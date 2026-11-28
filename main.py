@@ -1,99 +1,22 @@
 
-import sqlite3
-from pathlib import Path
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
-
-# ==================================================
-# НАСТРОЙКИ
-# ==================================================
-
-DB_NAME = Path(__file__).resolve().parent / "finbot.db"
-
-
-# ==================================================
-# РАБОТА С БАЗОЙ ДАННЫХ
-# ==================================================
-
-def get_connection():
-    connection = sqlite3.connect(DB_NAME)
-    connection.row_factory = sqlite3.Row
-    return connection
-
-
-def init_db():
-    """Создаёт базу и при необходимости обновляет её структуру."""
-
-    with get_connection() as connection:
-        cursor = connection.execute(
-            "SELECT name FROM sqlite_master "
-            "WHERE type='table' AND name='operations'"
-        )
-
-        table_exists = cursor.fetchone()
-
-        if not table_exists:
-            connection.execute("""
-                CREATE TABLE operations (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    type TEXT NOT NULL,
-                    amount_kopecks INTEGER NOT NULL,
-                    category TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                )
-            """)
-        else:
-            columns = {
-                row["name"]
-                for row in connection.execute(
-                    "PRAGMA table_info(operations)"
-                )
-            }
-
-            # Перенос старой структуры базы на новую.
-            if "amount" in columns and "amount_kopecks" not in columns:
-                connection.execute("""
-                    CREATE TABLE operations_new (
-                        id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        type TEXT NOT NULL,
-                        amount_kopecks INTEGER NOT NULL,
-                        category TEXT NOT NULL,
-                        created_at TEXT NOT NULL
-                    )
-                """)
-
-                connection.execute("""
-                    INSERT INTO operations_new (
-                        id, type, amount_kopecks, category, created_at
-                    )
-                    SELECT
-                        id,
-                        type,
-                        CAST(ROUND(amount * 100) AS INTEGER),
-                        category,
-                        ?
-                    FROM operations
-                """, (datetime.now().astimezone().isoformat(timespec="seconds"),))
-
-                connection.execute("DROP TABLE operations")
-                connection.execute(
-                    "ALTER TABLE operations_new RENAME TO operations"
-                )
-
-        connection.execute("""
-            CREATE INDEX IF NOT EXISTS idx_operations_type
-            ON operations(type)
-        """)
-
-        connection.execute("""
-            CREATE INDEX IF NOT EXISTS idx_operations_category
-            ON operations(category)
-        """)
+from database.db import init_db
+from services.finance import (
+    add_operation as save_operation,
+    get_operations,
+    get_operation,
+    update_operation,
+    delete_operation as remove_operation,
+    calculate_balance,
+    get_expense_statistics,
+    format_money,
+)
 
 
 # ==================================================
-# ПРОВЕРКА ДАННЫХ
+# ВВОД ДАННЫХ
 # ==================================================
 
 def input_amount():
@@ -121,11 +44,14 @@ def input_amount():
             return int(amount * 100)
 
         except InvalidOperation:
-            print("Ошибка! Введи корректную сумму, например 1500 или 1500.50.")
+            print(
+                "Ошибка! Введи корректную сумму, "
+                "например 1500 или 1500.50."
+            )
 
 
 def input_category():
-    """Запрашивает категорию."""
+    """Запрашивает категорию операции."""
 
     while True:
         category = input("Категория: ").strip()
@@ -136,15 +62,8 @@ def input_category():
         print("Категория не может быть пустой.")
 
 
-def format_money(amount_kopecks):
-    """Преобразует копейки в строку с рублями."""
-
-    amount = Decimal(amount_kopecks) / 100
-    return f"{amount:,.2f}".replace(",", " ") + " руб."
-
-
 # ==================================================
-# ДОБАВЛЕНИЕ ОПЕРАЦИЙ
+# ДОБАВЛЕНИЕ ОПЕРАЦИИ
 # ==================================================
 
 def add_operation(operation_type):
@@ -155,50 +74,9 @@ def add_operation(operation_type):
     amount = input_amount()
     category = input_category()
 
-    created_at = datetime.now().astimezone().isoformat(
-        timespec="seconds"
-    )
-
-    with get_connection() as connection:
-        connection.execute("""
-            INSERT INTO operations (
-                type, amount_kopecks, category, created_at
-            )
-            VALUES (?, ?, ?, ?)
-        """, (operation_type, amount, category, created_at))
+    save_operation(operation_type, amount, category)
 
     print("\nОперация успешно добавлена!")
-
-
-# ==================================================
-# ПОЛУЧЕНИЕ ОПЕРАЦИЙ
-# ==================================================
-
-def get_operations(operation_type=None, category=None):
-    """Получает операции с возможностью фильтрации."""
-
-    query = """
-        SELECT id, type, amount_kopecks, category, created_at
-        FROM operations
-        WHERE 1=1
-    """
-
-    parameters = []
-
-    if operation_type:
-        query += " AND type = ?"
-        parameters.append(operation_type)
-
-    if category:
-        query += " AND category LIKE ?"
-        parameters.append(f"%{category}%")
-
-    query += " ORDER BY id DESC"
-
-    with get_connection() as connection:
-        return connection.execute(
-            query, parameters
-        ).fetchall()
 
 
 # ==================================================
@@ -234,25 +112,8 @@ def show_operations(operations):
 
 
 # ==================================================
-# ФИНАНСОВЫЙ БАЛАНС
+# ФИНАНСОВАЯ СВОДКА
 # ==================================================
-
-def calculate_balance(operations):
-    """Рассчитывает доходы, расходы и баланс."""
-
-    income = 0
-    expense = 0
-
-    for operation in operations:
-        if operation["type"] == "income":
-            income += operation["amount_kopecks"]
-        elif operation["type"] == "expense":
-            expense += operation["amount_kopecks"]
-
-    balance = income - expense
-
-    return income, expense, balance
-
 
 def show_balance():
     """Показывает финансовую сводку."""
@@ -305,7 +166,7 @@ def filter_operations():
 
 
 # ==================================================
-# РЕДАКТИРОВАНИЕ ОПЕРАЦИЙ
+# РЕДАКТИРОВАНИЕ ОПЕРАЦИИ
 # ==================================================
 
 def edit_operation():
@@ -314,16 +175,14 @@ def edit_operation():
     show_operations(get_operations())
 
     try:
-        operation_id = int(input("\nID операции для редактирования: "))
+        operation_id = int(
+            input("\nID операции для редактирования: ")
+        )
     except ValueError:
         print("ID должен быть целым числом.")
         return
 
-    with get_connection() as connection:
-        operation = connection.execute(
-            "SELECT * FROM operations WHERE id = ?",
-            (operation_id,)
-        ).fetchone()
+    operation = get_operation(operation_id)
 
     if not operation:
         print("Операция не найдена.")
@@ -343,15 +202,16 @@ def edit_operation():
         operation_type = input("Новый тип: ").strip()
 
         if operation_type == "1":
-            new_type = "income"
+            field = "type"
+            value = "income"
+
         elif operation_type == "2":
-            new_type = "expense"
+            field = "type"
+            value = "expense"
+
         else:
             print("Неверный тип.")
             return
-
-        field = "type"
-        value = new_type
 
     elif choice == "2":
         field = "amount_kopecks"
@@ -365,17 +225,13 @@ def edit_operation():
         print("Неверная команда.")
         return
 
-    with get_connection() as connection:
-        connection.execute(
-            f"UPDATE operations SET {field} = ? WHERE id = ?",
-            (value, operation_id)
-        )
+    update_operation(operation_id, field, value)
 
     print("Операция успешно изменена!")
 
 
 # ==================================================
-# УДАЛЕНИЕ ОПЕРАЦИЙ
+# УДАЛЕНИЕ ОПЕРАЦИИ
 # ==================================================
 
 def delete_operation():
@@ -384,33 +240,28 @@ def delete_operation():
     show_operations(get_operations())
 
     try:
-        operation_id = int(input("\nID операции для удаления: "))
+        operation_id = int(
+            input("\nID операции для удаления: ")
+        )
     except ValueError:
         print("ID должен быть целым числом.")
         return
 
-    with get_connection() as connection:
-        operation = connection.execute(
-            "SELECT * FROM operations WHERE id = ?",
-            (operation_id,)
-        ).fetchone()
+    operation = get_operation(operation_id)
 
-        if not operation:
-            print("Операция не найдена.")
-            return
+    if not operation:
+        print("Операция не найдена.")
+        return
 
-        confirmation = input(
-            f"Удалить операцию №{operation_id}? (да/нет): "
-        ).strip().lower()
+    confirmation = input(
+        f"Удалить операцию №{operation_id}? (да/нет): "
+    ).strip().lower()
 
-        if confirmation not in ("да", "д", "yes", "y"):
-            print("Удаление отменено.")
-            return
+    if confirmation not in ("да", "д", "yes", "y"):
+        print("Удаление отменено.")
+        return
 
-        connection.execute(
-            "DELETE FROM operations WHERE id = ?",
-            (operation_id,)
-        )
+    remove_operation(operation_id)
 
     print("Операция удалена.")
 
@@ -422,14 +273,7 @@ def delete_operation():
 def show_statistics():
     """Показывает расходы по категориям."""
 
-    with get_connection() as connection:
-        statistics = connection.execute("""
-            SELECT category, SUM(amount_kopecks) AS total
-            FROM operations
-            WHERE type = 'expense'
-            GROUP BY category
-            ORDER BY total DESC
-        """).fetchall()
+    statistics = get_expense_statistics()
 
     print("\n========== РАСХОДЫ ПО КАТЕГОРИЯМ ==========")
 
