@@ -10,7 +10,7 @@ def format_money(amount_kopecks):
     return f"{amount:,.2f}".replace(",", " ") + " руб."
 
 
-def add_operation(operation_type, amount, category):
+def add_operation(operation_type, amount, category, telegram_id=None):
     if operation_type not in ("income", "expense"):
         raise ValueError("Недопустимый тип операции.")
 
@@ -28,17 +28,23 @@ def add_operation(operation_type, amount, category):
         cursor = connection.execute(
             """
             INSERT INTO operations (
-                type, amount_kopecks, category, created_at
+                type, amount_kopecks, category, created_at, telegram_id
             )
-            VALUES (?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (operation_type, amount, category.strip(), created_at)
+            (
+                operation_type,
+                amount,
+                category.strip(),
+                created_at,
+                telegram_id,
+            )
         )
 
         return cursor.lastrowid
 
 
-def get_operations(operation_type=None, category=None):
+def get_operations(operation_type=None, category=None, telegram_id=None):
     query = """
         SELECT id, type, amount_kopecks, category, created_at
         FROM operations
@@ -46,6 +52,10 @@ def get_operations(operation_type=None, category=None):
     """
 
     parameters = []
+
+    if telegram_id is not None:
+        query += " AND telegram_id = ?"
+        parameters.append(telegram_id)
 
     if operation_type:
         query += " AND type = ?"
@@ -63,15 +73,21 @@ def get_operations(operation_type=None, category=None):
         ).fetchall()
 
 
-def get_operation(operation_id):
+def get_operation(operation_id, telegram_id=None):
+    query = "SELECT * FROM operations WHERE id = ?"
+    parameters = [operation_id]
+
+    if telegram_id is not None:
+        query += " AND telegram_id = ?"
+        parameters.append(telegram_id)
+
     with get_connection() as connection:
         return connection.execute(
-            "SELECT * FROM operations WHERE id = ?",
-            (operation_id,)
+            query, parameters
         ).fetchone()
 
 
-def update_operation(operation_id, field, value):
+def update_operation(operation_id, field, value, telegram_id=None):
     allowed_fields = {"type", "amount_kopecks", "category"}
 
     if field not in allowed_fields:
@@ -89,22 +105,28 @@ def update_operation(operation_id, field, value):
             raise ValueError("Категория не может быть пустой.")
         value = value.strip()
 
-    with get_connection() as connection:
-        cursor = connection.execute(
-            f"UPDATE operations SET {field} = ? WHERE id = ?",
-            (value, operation_id)
-        )
+    query = f"UPDATE operations SET {field} = ? WHERE id = ?"
+    parameters = [value, operation_id]
 
+    if telegram_id is not None:
+        query += " AND telegram_id = ?"
+        parameters.append(telegram_id)
+
+    with get_connection() as connection:
+        cursor = connection.execute(query, parameters)
         return cursor.rowcount > 0
 
 
-def delete_operation(operation_id):
-    with get_connection() as connection:
-        cursor = connection.execute(
-            "DELETE FROM operations WHERE id = ?",
-            (operation_id,)
-        )
+def delete_operation(operation_id, telegram_id=None):
+    query = "DELETE FROM operations WHERE id = ?"
+    parameters = [operation_id]
 
+    if telegram_id is not None:
+        query += " AND telegram_id = ?"
+        parameters.append(telegram_id)
+
+    with get_connection() as connection:
+        cursor = connection.execute(query, parameters)
         return cursor.rowcount > 0
 
 
@@ -121,14 +143,25 @@ def calculate_balance(operations):
     return income, expense, income - expense
 
 
-def get_expense_statistics():
+def get_expense_statistics(telegram_id=None):
+    query = """
+        SELECT category, SUM(amount_kopecks) AS total
+        FROM operations
+        WHERE type = 'expense'
+    """
+
+    parameters = []
+
+    if telegram_id is not None:
+        query += " AND telegram_id = ?"
+        parameters.append(telegram_id)
+
+    query += """
+        GROUP BY category
+        ORDER BY total DESC
+    """
+
     with get_connection() as connection:
         return connection.execute(
-            """
-            SELECT category, SUM(amount_kopecks) AS total
-            FROM operations
-            WHERE type = 'expense'
-            GROUP BY category
-            ORDER BY total DESC
-            """
+            query, parameters
         ).fetchall()
