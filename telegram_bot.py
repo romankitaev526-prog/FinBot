@@ -1,6 +1,7 @@
 import asyncio
 import os
 
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, BotCommandScopeDefault
@@ -21,7 +22,10 @@ async def main():
 
     init_db()
 
-    bot = Bot(token=token)
+    bot = Bot(
+        token=token,
+        session=AiohttpSession(proxy="socks5://127.0.0.1:10808")
+    )
     dp = Dispatcher(storage=MemoryStorage())
 
     await bot.set_my_commands(
@@ -43,6 +47,7 @@ async def main():
     dp.include_router(router)
 
     print("FinBot запущен!")
+    print(await bot.get_me())
 
     try:
         await dp.start_polling(bot)

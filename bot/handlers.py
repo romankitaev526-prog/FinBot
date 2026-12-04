@@ -1,4 +1,4 @@
-
+import calendar
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
@@ -11,10 +11,8 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardMarkup,
     InlineKeyboardButton,
-    ReplyKeyboardMarkup,
-    KeyboardButton,
-    ReplyKeyboardRemove,
 )
+from aiogram.exceptions import TelegramBadRequest
 
 from services.finance import (
     get_operations,
@@ -26,14 +24,21 @@ from services.finance import (
 )
 
 from services.translations import get_text, get_category_text
+
 from database.db import (
     get_connection,
     get_user_language,
     set_user_language,
+    save_menu_message,
+    get_menu_message,
 )
 
 router = Router()
 
+
+# --------------------------------------------------
+# Состояния
+# --------------------------------------------------
 
 class AddOperation(StatesGroup):
     waiting_for_type = State()
@@ -51,6 +56,10 @@ class EditOperation(StatesGroup):
     waiting_for_amount = State()
     waiting_for_category = State()
 
+
+# --------------------------------------------------
+# Категории и переводы
+# --------------------------------------------------
 
 DEFAULT_CATEGORIES = {
     "income": [
@@ -106,8 +115,25 @@ CATEGORY_LABELS = {
 }
 
 
+MONTHS = {
+    "ru": [
+        "Январь", "Февраль", "Март", "Апрель",
+        "Май", "Июнь", "Июль", "Август",
+        "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
+    ],
+    "en": [
+        "January", "February", "March", "April",
+        "May", "June", "July", "August",
+        "September", "October", "November", "December",
+    ],
+}
+
+
+# --------------------------------------------------
+# Общие функции
+# --------------------------------------------------
+
 def category_label(language, category):
-    # Исправляем старую опечатку только при отображении.
     if category == "Продкуты":
         category = "Продукты"
 
@@ -117,36 +143,18 @@ def category_label(language, category):
     ).get(category, get_category_text(language, category))
 
 
-def add_type_keyboard(language):
-    if language == "en":
-        income_text = "💰 Income"
-        expense_text = "💸 Expense"
-        cancel_text = "❌ Cancel"
-    else:
-        income_text = "💰 Доход"
-        expense_text = "💸 Расход"
-        cancel_text = "❌ Отмена"
+def format_operation_text(operation, language):
+    sign = "+" if operation["type"] == "income" else "-"
 
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [
-                KeyboardButton(text=income_text),
-                KeyboardButton(text=expense_text),
-            ],
-            [KeyboardButton(text=cancel_text)],
-        ],
-        resize_keyboard=True,
-        one_time_keyboard=True,
-    )
+    date = datetime.fromisoformat(
+        operation["created_at"]
+    ).strftime("%d.%m.%Y %H:%M")
 
-
-def cancel_keyboard(language):
-    text = "❌ Cancel" if language == "en" else "❌ Отмена"
-
-    return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text=text)]],
-        resize_keyboard=True,
-        one_time_keyboard=True,
+    return (
+        f"{date}\n"
+        f"{sign}{format_money(operation['amount_kopecks'])}\n"
+        f"{get_text(language, 'category')}: "
+        f"{category_label(language, operation['category'])}"
     )
 
 
@@ -168,7 +176,6 @@ def get_categories(telegram_id, operation_type):
     with get_connection() as connection:
         ensure_category_active_column(connection)
 
-        # Добавляем стандартные категории пользователя.
         for category in DEFAULT_CATEGORIES[operation_type]:
             connection.execute(
                 """
@@ -180,7 +187,6 @@ def get_categories(telegram_id, operation_type):
                 (telegram_id, operation_type, category)
             )
 
-        # Добавляем категории из старых операций.
         old_categories = connection.execute(
             """
             SELECT DISTINCT category
@@ -214,38 +220,6 @@ def get_categories(telegram_id, operation_type):
         ).fetchall()
 
 
-def category_keyboard(categories, language):
-    buttons = []
-
-    for category in categories:
-        buttons.append([
-            InlineKeyboardButton(
-                text=category_label(language, category["name"]),
-                callback_data=f"category:{category['id']}"
-            )
-        ])
-
-    buttons.append([
-        InlineKeyboardButton(
-            text=category_label(language, "➕ Добавить категорию"),
-            callback_data="category:new"
-        )
-    ])
-
-    buttons.append([
-        InlineKeyboardButton(
-            text=category_label(language, "❌ Отмена"),
-            callback_data="category:cancel"
-        )
-    ])
-
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
-
-
-def finish_operation_keyboard(language):
-    return ReplyKeyboardRemove()
-
-
 def save_user_operation(telegram_id, operation_type, amount, category):
     return add_operation(
         operation_type,
@@ -255,82 +229,790 @@ def save_user_operation(telegram_id, operation_type, amount, category):
     )
 
 
-# --------------------------------------------------
-# Основные команды
-# --------------------------------------------------
+async def delete_user_message(message):
+    """
+    Удаляет сообщение пользователя после обработки.
 
-@router.message(Command("start", "старт"))
-async def start_handler(message: Message):
-    language = get_user_language(message.from_user.id)
+    Если Telegram не разрешает удаление, просто продолжаем работу.
+    """
+    try:
+        await message.delete()
+    except TelegramBadRequest:
+        pass
 
-    await message.answer(get_text(language, "start"))
 
+async def edit_screen(
+    bot,
+    telegram_id,
+    chat_id,
+    text,
+    reply_markup=None,
+    source_message=None,
+):
+    """
+    Обновляет сохранённое сообщение главного интерфейса.
 
-@router.message(Command("balance", "баланс"))
-async def balance_handler(message: Message):
-    telegram_id = message.from_user.id
-    language = get_user_language(telegram_id)
+    Если сообщение ещё не сохранено или уже недоступно,
+    создаёт новое и сохраняет его идентификаторы.
+    """
 
-    operations = get_operations(telegram_id=telegram_id)
-    income, expense, balance = calculate_balance(operations)
+    message_id = None
 
-    await message.answer(
-        f"{get_text(language, 'balance_title')}\n\n"
-        f"{get_text(language, 'income')}: {format_money(income)}\n"
-        f"{get_text(language, 'expense')}: {format_money(expense)}\n"
-        f"{get_text(language, 'current_balance')}: {format_money(balance)}"
+    if source_message is not None:
+        message_id = source_message.message_id
+        chat_id = source_message.chat.id
+
+    else:
+        saved_message = get_menu_message(telegram_id)
+
+        if saved_message:
+            saved_chat_id, message_id = saved_message
+            chat_id = saved_chat_id
+
+    if message_id is not None:
+        try:
+            print(
+                f"DEBUG: редактируем "
+                f"chat_id={chat_id}, message_id={message_id}"
+            )
+
+            await bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                reply_markup=reply_markup,
+            )
+
+            print("DEBUG: сообщение успешно отредактировано")
+
+            save_menu_message(
+                telegram_id,
+                chat_id,
+                message_id
+            )
+
+            return
+
+        except TelegramBadRequest as error:
+            if "message is not modified" in str(error).lower():
+                print("DEBUG: сообщение уже содержит актуальный текст")
+
+                save_menu_message(
+                    telegram_id,
+                    chat_id,
+                    message_id
+                )
+
+                return
+
+            print(f"DEBUG: не удалось отредактировать сообщение: {error}")
+            print("DEBUG: отправляем новое сообщение")
+
+    new_message = await bot.send_message(
+        chat_id=chat_id,
+        text=text,
+        reply_markup=reply_markup,
+    )
+
+    save_menu_message(
+        telegram_id,
+        new_message.chat.id,
+        new_message.message_id
+    )
+
+    print(
+        f"DEBUG: новое меню отправлено, "
+        f"message_id={new_message.message_id}"
     )
 
 
-@router.message(Command("history", "история"))
-async def history_handler(message: Message):
-    telegram_id = message.from_user.id
-    language = get_user_language(telegram_id)
+async def edit_current_screen(callback, text, reply_markup=None):
+    """
+    Обновляет экран, с которого пользователь нажал кнопку.
+    """
+    telegram_id = callback.from_user.id
 
-    operations = get_operations(
-        telegram_id=telegram_id
-    )[:10]
+    await edit_screen(
+        bot=callback.bot,
+        telegram_id=telegram_id,
+        chat_id=callback.message.chat.id,
+        text=text,
+        reply_markup=reply_markup,
+        source_message=callback.message,
+    )
 
-    if not operations:
-        await message.answer(get_text(language, "empty_history"))
-        return
 
-    lines = [get_text(language, "history_title") + "\n"]
-    buttons = []
+# --------------------------------------------------
+# Главное меню
+# --------------------------------------------------
 
-    for operation in operations:
-        sign = "+" if operation["type"] == "income" else "-"
+def main_menu_keyboard(language):
+    if language == "ru":
+        balance_text = "💰 Баланс"
+        history_text = "📅 История"
+        add_text = "➕ Добавить операцию"
+        categories_text = "📂 Категории"
+        settings_text = "⚙️ Настройки"
+    else:
+        balance_text = "💰 Balance"
+        history_text = "📅 History"
+        add_text = "➕ Add transaction"
+        categories_text = "📂 Categories"
+        settings_text = "⚙️ Settings"
 
-        date = datetime.fromisoformat(
-            operation["created_at"]
-        ).strftime("%d.%m.%Y %H:%M")
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=balance_text,
+                    callback_data="menu:balance"
+                ),
+                InlineKeyboardButton(
+                    text=history_text,
+                    callback_data="menu:history"
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=add_text,
+                    callback_data="menu:add"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=categories_text,
+                    callback_data="menu:categories"
+                ),
+                InlineKeyboardButton(
+                    text=settings_text,
+                    callback_data="menu:settings"
+                ),
+            ],
+        ]
+    )
 
-        lines.append(
-            f"{date}\n"
-            f"{sign}{format_money(operation['amount_kopecks'])}\n"
-            f"{get_text(language, 'category')}: "
-            f"{get_category_text(language, operation['category'])}\n"
+
+def home_keyboard(language):
+    text = "🏠 Главное меню" if language == "ru" else "🏠 Main menu"
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=text,
+                    callback_data="menu:home"
+                )
+            ]
+        ]
+    )
+
+
+def build_home_view(telegram_id, language):
+    operations = get_operations(telegram_id=telegram_id)
+
+    income, expense, balance = calculate_balance(operations)
+
+    if language == "ru":
+        text = (
+            "💳 FinBot — финансовый помощник\n\n"
+            f"💰 Доходы: {format_money(income)}\n"
+            f"💸 Расходы: {format_money(expense)}\n"
+            f"📊 Баланс: {format_money(balance)}\n\n"
+            "Выбери нужный раздел:"
+        )
+    else:
+        text = (
+            "💳 FinBot — financial assistant\n\n"
+            f"💰 Income: {format_money(income)}\n"
+            f"💸 Expenses: {format_money(expense)}\n"
+            f"📊 Balance: {format_money(balance)}\n\n"
+            "Choose a section:"
         )
 
-        buttons.append([
+    return text, main_menu_keyboard(language)
+
+
+async def show_home(
+    bot,
+    telegram_id,
+    chat_id,
+    source_message=None,
+):
+    language = get_user_language(telegram_id)
+
+    text, keyboard = build_home_view(
+        telegram_id,
+        language
+    )
+
+    await edit_screen(
+        bot=bot,
+        telegram_id=telegram_id,
+        chat_id=chat_id,
+        text=text,
+        reply_markup=keyboard,
+        source_message=source_message,
+    )
+
+
+# --------------------------------------------------
+# Баланс
+# --------------------------------------------------
+
+def build_balance_view(telegram_id, language):
+    operations = get_operations(telegram_id=telegram_id)
+
+    income, expense, balance = calculate_balance(operations)
+
+    if language == "ru":
+        text = (
+            "💰 Текущий баланс\n\n"
+            f"Доходы: {format_money(income)}\n"
+            f"Расходы: {format_money(expense)}\n"
+            f"Остаток: {format_money(balance)}"
+        )
+    else:
+        text = (
+            "💰 Current balance\n\n"
+            f"Income: {format_money(income)}\n"
+            f"Expenses: {format_money(expense)}\n"
+            f"Remaining: {format_money(balance)}"
+        )
+
+    return text, home_keyboard(language)
+
+
+@router.callback_query(F.data == "menu:balance")
+async def menu_balance_callback(callback: CallbackQuery):
+    telegram_id = callback.from_user.id
+    language = get_user_language(telegram_id)
+
+    text, keyboard = build_balance_view(
+        telegram_id,
+        language
+    )
+
+    await edit_current_screen(
+        callback,
+        text,
+        keyboard
+    )
+
+    await callback.answer()
+
+
+# --------------------------------------------------
+# Финансовый календарь
+# --------------------------------------------------
+
+def get_month_operations(operations, year, month):
+    result = []
+
+    for operation in operations:
+        operation_date = datetime.fromisoformat(
+            operation["created_at"]
+        ).date()
+
+        if operation_date.year == year and operation_date.month == month:
+            result.append(operation)
+
+    return result
+
+
+def get_day_operations(month_operations, selected_day):
+    result = []
+
+    for operation in month_operations:
+        operation_date = datetime.fromisoformat(
+            operation["created_at"]
+        ).date()
+
+        if operation_date.day == selected_day:
+            result.append(operation)
+
+    result.sort(
+        key=lambda operation: (
+            operation["created_at"],
+            operation["id"]
+        )
+    )
+
+    return result
+
+
+def format_operation_button(operation, language):
+    operation_date = datetime.fromisoformat(
+        operation["created_at"]
+    )
+
+    time = operation_date.strftime("%H:%M")
+    sign = "+" if operation["type"] == "income" else "-"
+    amount = format_money(operation["amount_kopecks"])
+
+    category = category_label(
+        language,
+        operation["category"]
+    )
+
+    return f"{time} · {sign}{amount} · {category}"
+
+
+def build_history_view(telegram_id, language, year, month):
+    operations = get_operations(telegram_id=telegram_id)
+
+    month_operations = get_month_operations(
+        operations,
+        year,
+        month
+    )
+
+    income, expense, balance = calculate_balance(month_operations)
+
+    month_name = MONTHS[language][month - 1]
+
+    if language == "ru":
+        income_label = "Доходы"
+        expense_label = "Расходы"
+        balance_label = "Баланс"
+        choose_day = "Выбери дату:"
+        empty_month = "В этом месяце операций пока нет."
+    else:
+        income_label = "Income"
+        expense_label = "Expenses"
+        balance_label = "Balance"
+        choose_day = "Choose a date:"
+        empty_month = "No transactions this month yet."
+
+    text = (
+        f"📅 {month_name} {year}\n\n"
+        f"💰 {income_label}: {format_money(income)}\n"
+        f"💸 {expense_label}: {format_money(expense)}\n"
+        f"📊 {balance_label}: {format_money(balance)}"
+    )
+
+    days_with_operations = set()
+
+    for operation in month_operations:
+        operation_date = datetime.fromisoformat(
+            operation["created_at"]
+        ).date()
+
+        days_with_operations.add(operation_date.day)
+
+    keyboard = []
+
+    previous_month = month - 1
+    previous_year = year
+
+    if previous_month == 0:
+        previous_month = 12
+        previous_year -= 1
+
+    next_month = month + 1
+    next_year = year
+
+    if next_month == 13:
+        next_month = 1
+        next_year += 1
+
+    keyboard.append([
+        InlineKeyboardButton(
+            text="◀️",
+            callback_data=(
+                f"history:month:{previous_year}-{previous_month:02d}"
+            )
+        ),
+        InlineKeyboardButton(
+            text="▶️",
+            callback_data=(
+                f"history:month:{next_year}-{next_month:02d}"
+            )
+        ),
+    ])
+
+    days_in_month = calendar.monthrange(year, month)[1]
+    day_buttons = []
+
+    for day in range(1, days_in_month + 1):
+        marker = "•" if day in days_with_operations else ""
+
+        day_buttons.append(
             InlineKeyboardButton(
-                text=(
-                    f"✏️ Редактировать #{operation['id']}"
-                    if language == "ru"
-                    else f"✏️ Edit #{operation['id']}"
-                ),
-                callback_data=f"operation_edit:open:{operation['id']}"
+                text=f"{marker}{day}",
+                callback_data=(
+                    f"history:day:{year}-{month:02d}-{day:02d}"
+                )
+            )
+        )
+
+        if len(day_buttons) == 3:
+            keyboard.append(day_buttons)
+            day_buttons = []
+
+    if day_buttons:
+        keyboard.append(day_buttons)
+
+    text += (
+        f"\n\n{choose_day}"
+        if month_operations
+        else f"\n\n{empty_month}"
+    )
+
+    keyboard.append([
+        InlineKeyboardButton(
+            text="🏠 Главное меню" if language == "ru" else "🏠 Main menu",
+            callback_data="menu:home"
+        )
+    ])
+
+    return text, InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+
+def build_day_view(telegram_id, language, selected_date):
+    operations = get_operations(telegram_id=telegram_id)
+
+    month_operations = get_month_operations(
+        operations,
+        selected_date.year,
+        selected_date.month
+    )
+
+    day_operations = get_day_operations(
+        month_operations,
+        selected_date.day
+    )
+
+    date_text = selected_date.strftime("%d.%m.%Y")
+
+    if language == "ru":
+        title = f"📆 Операции за {date_text}"
+        empty_text = "В этот день операций нет."
+        back_text = "◀️ К календарю"
+    else:
+        title = f"📆 Transactions for {date_text}"
+        empty_text = "There are no transactions on this day."
+        back_text = "◀️ Calendar"
+
+    keyboard = []
+
+    for operation in day_operations:
+        keyboard.append([
+            InlineKeyboardButton(
+                text=format_operation_button(operation, language),
+                callback_data=(
+                    f"history:operation:"
+                    f"{operation['id']}:"
+                    f"{selected_date.isoformat()}"
+                )
             )
         ])
 
-    await message.answer(
-        "\n".join(lines),
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+    keyboard.append([
+        InlineKeyboardButton(
+            text=back_text,
+            callback_data=(
+                f"history:dayback:{selected_date.isoformat()}"
+            )
+        )
+    ])
+
+    keyboard.append([
+        InlineKeyboardButton(
+            text="🏠 Главное меню" if language == "ru" else "🏠 Main menu",
+            callback_data="menu:home"
+        )
+    ])
+
+    text = title
+
+    if not day_operations:
+        text += f"\n\n{empty_text}"
+
+    return text, InlineKeyboardMarkup(inline_keyboard=keyboard)
+
+
+async def refresh_history_message(
+    bot,
+    chat_id,
+    message_id,
+    telegram_id,
+    language,
+    year,
+    month,
+):
+    text, keyboard = build_history_view(
+        telegram_id,
+        language,
+        year,
+        month
+    )
+
+    await bot.edit_message_text(
+        chat_id=chat_id,
+        message_id=message_id,
+        text=text,
+        reply_markup=keyboard
     )
 
 
+async def refresh_day_message(
+    bot,
+    chat_id,
+    message_id,
+    telegram_id,
+    language,
+    selected_date,
+):
+    text, keyboard = build_day_view(
+        telegram_id,
+        language,
+        selected_date
+    )
+
+    await bot.edit_message_text(
+        chat_id=chat_id,
+        message_id=message_id,
+        text=text,
+        reply_markup=keyboard
+    )
+
+
+@router.callback_query(F.data == "menu:history")
+async def menu_history_callback(callback: CallbackQuery):
+    telegram_id = callback.from_user.id
+    language = get_user_language(telegram_id)
+
+    now = datetime.now().astimezone()
+
+    text, keyboard = build_history_view(
+        telegram_id,
+        language,
+        now.year,
+        now.month
+    )
+
+    await edit_current_screen(
+        callback,
+        text,
+        keyboard
+    )
+
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("history:month:"))
+async def history_month_callback(callback: CallbackQuery):
+    telegram_id = callback.from_user.id
+    language = get_user_language(telegram_id)
+
+    try:
+        year_month = callback.data.split(":")[2]
+        year, month = map(int, year_month.split("-"))
+
+        if month < 1 or month > 12:
+            raise ValueError
+
+    except (ValueError, IndexError):
+        await callback.answer()
+        return
+
+    text, keyboard = build_history_view(
+        telegram_id,
+        language,
+        year,
+        month
+    )
+
+    await edit_current_screen(
+        callback,
+        text,
+        keyboard
+    )
+
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("history:day:"))
+async def history_day_callback(callback: CallbackQuery):
+    telegram_id = callback.from_user.id
+    language = get_user_language(telegram_id)
+
+    try:
+        date_value = callback.data.split(":")[2]
+
+        selected_date = datetime.strptime(
+            date_value,
+            "%Y-%m-%d"
+        ).date()
+
+    except (ValueError, IndexError):
+        await callback.answer()
+        return
+
+    text, keyboard = build_day_view(
+        telegram_id,
+        language,
+        selected_date
+    )
+
+    # Важно: редактируем текущее сообщение, а не отправляем новое.
+    await edit_current_screen(
+        callback,
+        text,
+        keyboard
+    )
+
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("history:dayback:"))
+async def history_day_back_callback(callback: CallbackQuery):
+    telegram_id = callback.from_user.id
+    language = get_user_language(telegram_id)
+
+    try:
+        date_value = callback.data.split(":")[2]
+
+        selected_date = datetime.strptime(
+            date_value,
+            "%Y-%m-%d"
+        ).date()
+
+    except (ValueError, IndexError):
+        await callback.answer()
+        return
+
+    text, keyboard = build_history_view(
+        telegram_id,
+        language,
+        selected_date.year,
+        selected_date.month
+    )
+
+    await edit_current_screen(
+        callback,
+        text,
+        keyboard
+    )
+
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("history:operation:"))
+async def history_operation_callback(callback: CallbackQuery):
+    telegram_id = callback.from_user.id
+    language = get_user_language(telegram_id)
+
+    parts = callback.data.split(":")
+
+    try:
+        operation_id = int(parts[2])
+
+        selected_date = datetime.strptime(
+            parts[3],
+            "%Y-%m-%d"
+        ).date()
+
+    except (ValueError, IndexError):
+        await callback.answer()
+        return
+
+    operation = get_operation(
+        operation_id,
+        telegram_id=telegram_id
+    )
+
+    if not operation:
+        await callback.answer(
+            "Операция не найдена."
+            if language == "ru"
+            else "Transaction not found.",
+            show_alert=True
+        )
+        return
+
+    sign = "+" if operation["type"] == "income" else "-"
+
+    if language == "ru":
+        title = f"📋 Операция #{operation_id}"
+        date_label = "Дата"
+        amount_label = "Сумма"
+        category_text = "Категория"
+        type_label = "Тип"
+        income_text = "Доход"
+        expense_text = "Расход"
+        edit_text = "✏️ Редактировать"
+        back_text = "◀️ К списку операций"
+    else:
+        title = f"📋 Transaction #{operation_id}"
+        date_label = "Date"
+        amount_label = "Amount"
+        category_text = "Category"
+        type_label = "Type"
+        income_text = "Income"
+        expense_text = "Expense"
+        edit_text = "✏️ Edit"
+        back_text = "◀️ Back to transactions"
+
+    operation_date = datetime.fromisoformat(
+        operation["created_at"]
+    ).strftime("%d.%m.%Y %H:%M")
+
+    operation_type = (
+        income_text
+        if operation["type"] == "income"
+        else expense_text
+    )
+
+    text = (
+        f"{title}\n\n"
+        f"🕒 {date_label}: {operation_date}\n"
+        f"💰 {amount_label}: {sign}{format_money(operation['amount_kopecks'])}\n"
+        f"📂 {category_text}: "
+        f"{category_label(language, operation['category'])}\n"
+        f"🔖 {type_label}: {operation_type}"
+    )
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=edit_text,
+                    callback_data=(
+                        f"operation_edit:open:"
+                        f"{operation_id}:"
+                        f"{selected_date.isoformat()}"
+                    )
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=back_text,
+                    callback_data=(
+                        f"history:dayback:{selected_date.isoformat()}"
+                    )
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🏠 Главное меню" if language == "ru" else "🏠 Main menu",
+                    callback_data="menu:home"
+                )
+            ]
+        ]
+    )
+
+    await edit_current_screen(
+        callback,
+        text,
+        keyboard
+    )
+
+    await callback.answer()
+
+
 # --------------------------------------------------
-# Редактирование финансовых операций
+# Редактирование операций
 # --------------------------------------------------
 
 def operation_edit_keyboard(operation_id, language):
@@ -367,6 +1049,38 @@ def operation_edit_keyboard(operation_id, language):
     )
 
 
+async def restore_history_after_edit(
+    bot,
+    data,
+    telegram_id,
+    language,
+):
+    chat_id = data.get("history_chat_id")
+    message_id = data.get("history_message_id")
+    selected_date_value = data.get("history_date")
+
+    if (
+        chat_id is None
+        or message_id is None
+        or selected_date_value is None
+    ):
+        return
+
+    selected_date = datetime.strptime(
+        selected_date_value,
+        "%Y-%m-%d"
+    ).date()
+
+    await refresh_day_message(
+        bot,
+        chat_id,
+        message_id,
+        telegram_id,
+        language,
+        selected_date
+    )
+
+
 @router.callback_query(F.data.startswith("operation_edit:open:"))
 async def open_operation_edit(
     callback: CallbackQuery,
@@ -375,9 +1089,30 @@ async def open_operation_edit(
     telegram_id = callback.from_user.id
     language = get_user_language(telegram_id)
 
+    parts = callback.data.split(":")
+
     try:
-        operation_id = int(callback.data.rsplit(":", 1)[1])
-    except ValueError:
+        operation_id = int(parts[2])
+
+        if len(parts) == 4:
+            history_date = datetime.strptime(
+                parts[3],
+                "%Y-%m-%d"
+            ).date()
+        else:
+            operation = get_operation(
+                operation_id,
+                telegram_id=telegram_id
+            )
+
+            if not operation:
+                raise ValueError
+
+            history_date = datetime.fromisoformat(
+                operation["created_at"]
+            ).date()
+
+    except (ValueError, IndexError, TypeError):
         await callback.answer()
         return
 
@@ -395,24 +1130,38 @@ async def open_operation_edit(
         )
         return
 
-    sign = "+" if operation["type"] == "income" else "-"
-
     await state.clear()
 
-    await callback.message.edit_text(
+    await state.update_data(
+        operation_id=operation_id,
+        history_chat_id=callback.message.chat.id,
+        history_message_id=callback.message.message_id,
+        history_date=history_date.isoformat(),
+    )
+
+    sign = "+" if operation["type"] == "income" else "-"
+
+    text = (
         (
             f"Редактирование операции #{operation_id}\n\n"
             f"Сумма: {sign}{format_money(operation['amount_kopecks'])}\n"
             f"Категория: {category_label(language, operation['category'])}\n\n"
             "Что хочешь изменить?"
-            if language == "ru"
-            else
+        )
+        if language == "ru"
+        else
+        (
             f"Editing transaction #{operation_id}\n\n"
             f"Amount: {sign}{format_money(operation['amount_kopecks'])}\n"
             f"Category: {category_label(language, operation['category'])}\n\n"
             "What would you like to change?"
-        ),
-        reply_markup=operation_edit_keyboard(operation_id, language)
+        )
+    )
+
+    await edit_current_screen(
+        callback,
+        text,
+        operation_edit_keyboard(operation_id, language)
     )
 
     await callback.answer()
@@ -454,25 +1203,34 @@ async def choose_operation_edit_field(
     if field == "amount":
         await state.set_state(EditOperation.waiting_for_amount)
 
-        await callback.message.edit_text(
+        text = (
             (
                 f"Введи новую сумму для операции #{operation_id}.\n"
                 "Например: 1500 или 250.50"
-                if language == "ru"
-                else
+            )
+            if language == "ru"
+            else
+            (
                 f"Enter the new amount for transaction #{operation_id}.\n"
                 "For example: 1500 or 250.50"
-            ),
-            reply_markup=InlineKeyboardMarkup(
-                inline_keyboard=[
-                    [
-                        InlineKeyboardButton(
-                            text="❌ Отмена" if language == "ru" else "❌ Cancel",
-                            callback_data="operation_edit:cancel"
-                        )
-                    ]
-                ]
             )
+        )
+
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="❌ Отмена" if language == "ru" else "❌ Cancel",
+                        callback_data="operation_edit:cancel"
+                    )
+                ]
+            ]
+        )
+
+        await edit_current_screen(
+            callback,
+            text,
+            keyboard
         )
 
     else:
@@ -512,11 +1270,12 @@ async def choose_operation_edit_field(
             )
         ])
 
-        await callback.message.edit_text(
+        await edit_current_screen(
+            callback,
             "Выбери новую категорию:"
             if language == "ru"
             else "Choose a new category:",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+            InlineKeyboardMarkup(inline_keyboard=buttons)
         )
 
     await callback.answer()
@@ -533,26 +1292,58 @@ async def save_edited_amount(
     try:
         amount = Decimal(message.text.replace(",", "."))
     except (InvalidOperation, AttributeError):
-        await message.answer(
+        await delete_user_message(message)
+
+        await edit_screen(
+            message.bot,
+            telegram_id,
+            message.chat.id,
             "Введи корректную сумму, например 1500 или 250.50."
             if language == "ru"
-            else "Enter a valid amount, for example 1500 or 250.50."
+            else "Enter a valid amount, for example 1500 or 250.50.",
+            home_keyboard(language)
         )
         return
 
     if not amount.is_finite() or amount <= 0:
-        await message.answer(
+        await delete_user_message(message)
+
+        await edit_screen(
+            message.bot,
+            telegram_id,
+            message.chat.id,
             "Сумма должна быть больше нуля."
             if language == "ru"
-            else "Amount must be greater than zero."
+            else "Amount must be greater than zero.",
+            home_keyboard(language)
+        )
+        return
+
+    if amount > Decimal("100000000"):
+        await delete_user_message(message)
+
+        await edit_screen(
+            message.bot,
+            telegram_id,
+            message.chat.id,
+            "Максимальная сумма одной операции — 100 000 000 руб."
+            if language == "ru"
+            else "The maximum transaction amount is 100,000,000 RUB.",
+            home_keyboard(language)
         )
         return
 
     if amount != amount.quantize(Decimal("0.01")):
-        await message.answer(
+        await delete_user_message(message)
+
+        await edit_screen(
+            message.bot,
+            telegram_id,
+            message.chat.id,
             "Можно указать не более двух знаков после запятой."
             if language == "ru"
-            else "Use no more than two decimal places."
+            else "Use no more than two decimal places.",
+            home_keyboard(language)
         )
         return
 
@@ -566,26 +1357,30 @@ async def save_edited_amount(
         telegram_id=telegram_id
     )
 
-    await state.clear()
+    await delete_user_message(message)
 
     if not updated:
-        await message.answer(
+        await state.clear()
+
+        await edit_screen(
+            message.bot,
+            telegram_id,
+            message.chat.id,
             "Не удалось изменить операцию."
             if language == "ru"
-            else "Could not update the transaction."
+            else "Could not update the transaction.",
+            home_keyboard(language)
         )
         return
 
-    await message.answer(
-        (
-            f"Сумма операции #{operation_id} изменена.\n"
-            f"Новая сумма: {format_money(int(amount * 100))}"
-            if language == "ru"
-            else
-            f"Transaction #{operation_id} amount updated.\n"
-            f"New amount: {format_money(int(amount * 100))}"
-        )
+    await restore_history_after_edit(
+        message.bot,
+        data,
+        telegram_id,
+        language
     )
+
+    await state.clear()
 
 
 @router.callback_query(
@@ -658,8 +1453,6 @@ async def save_edited_category(
         telegram_id=telegram_id
     )
 
-    await state.clear()
-
     if not updated:
         await callback.answer(
             "Не удалось изменить операцию."
@@ -669,18 +1462,22 @@ async def save_edited_category(
         )
         return
 
-    await callback.message.edit_text(
-        (
-            f"Категория операции #{operation_id} изменена.\n"
-            f"Новая категория: {category_label(language, category['name'])}"
-            if language == "ru"
-            else
-            f"Transaction #{operation_id} category updated.\n"
-            f"New category: {category_label(language, category['name'])}"
-        )
+    data = await state.get_data()
+
+    await restore_history_after_edit(
+        callback.bot,
+        data,
+        telegram_id,
+        language
     )
 
-    await callback.answer()
+    await state.clear()
+
+    await callback.answer(
+        "Категория обновлена."
+        if language == "ru"
+        else "Category updated."
+    )
 
 
 @router.callback_query(F.data == "operation_edit:cancel")
@@ -689,23 +1486,31 @@ async def cancel_operation_edit(
     state: FSMContext
 ):
     language = get_user_language(callback.from_user.id)
+    telegram_id = callback.from_user.id
+
+    data = await state.get_data()
+
+    await restore_history_after_edit(
+        callback.bot,
+        data,
+        telegram_id,
+        language
+    )
 
     await state.clear()
 
-    await callback.message.edit_text(
+    await callback.answer(
         "Редактирование отменено."
         if language == "ru"
         else "Editing cancelled."
     )
-
-    await callback.answer()
 
 
 # --------------------------------------------------
 # Управление категориями
 # --------------------------------------------------
 
-def categories_management_keyboard(language, has_custom_categories=True):
+def categories_management_keyboard(language):
     if language == "ru":
         add_text = "➕ Добавить категорию"
         delete_text = "🗑 Удалить категорию"
@@ -713,22 +1518,28 @@ def categories_management_keyboard(language, has_custom_categories=True):
         add_text = "➕ Add category"
         delete_text = "🗑 Delete category"
 
-    buttons = [
-        [
-            InlineKeyboardButton(
-                text=add_text,
-                callback_data="categories:add"
-            )
-        ],
-        [
-            InlineKeyboardButton(
-                text=delete_text,
-                callback_data="categories:delete"
-            )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=add_text,
+                    callback_data="categories:add"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=delete_text,
+                    callback_data="categories:delete"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🏠 Главное меню" if language == "ru" else "🏠 Main menu",
+                    callback_data="menu:home"
+                )
+            ]
         ]
-    ]
-
-    return InlineKeyboardMarkup(inline_keyboard=buttons)
+    )
 
 
 def custom_categories(telegram_id):
@@ -754,14 +1565,9 @@ def custom_categories(telegram_id):
     return result
 
 
-@router.message(Command("categories", "категории"))
-async def categories_handler(message: Message):
-    telegram_id = message.from_user.id
-    language = get_user_language(telegram_id)
-
+def build_categories_view(telegram_id, language):
     income_categories = get_categories(telegram_id, "income")
     expense_categories = get_categories(telegram_id, "expense")
-    user_custom_categories = custom_categories(telegram_id)
 
     if language == "ru":
         income_title = "💰 Категории доходов:"
@@ -789,57 +1595,39 @@ async def categories_handler(message: Message):
     income_list = format_categories(income_categories)
     expense_list = format_categories(expense_categories)
 
-    await message.answer(
+    text = (
         f"{income_title}\n{income_list}\n\n"
         f"{expense_title}\n{expense_list}"
-        f"{menu_title}",
-        reply_markup=categories_management_keyboard(
-            language,
-            bool(user_custom_categories)
-        )
+        f"{menu_title}"
     )
 
+    return text, categories_management_keyboard(language)
 
-# Новая команда из меню Telegram.
-@router.message(Command("add_category"))
-async def add_category_command(message: Message, state: FSMContext):
-    language = get_user_language(message.from_user.id)
 
-    keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="💰 Доход" if language == "ru" else "💰 Income",
-                    callback_data="categories:type:income"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="💸 Расход" if language == "ru" else "💸 Expense",
-                    callback_data="categories:type:expense"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text="❌ Отмена" if language == "ru" else "❌ Cancel",
-                    callback_data="categories:cancel"
-                )
-            ]
-        ]
+@router.callback_query(F.data == "menu:categories")
+async def menu_categories_callback(callback: CallbackQuery):
+    telegram_id = callback.from_user.id
+    language = get_user_language(telegram_id)
+
+    text, keyboard = build_categories_view(
+        telegram_id,
+        language
     )
 
-    await state.set_state(CategoryManagement.waiting_for_type)
-
-    await message.answer(
-        "Для какого типа операции добавить категорию?"
-        if language == "ru"
-        else "For which transaction type should the category be added?",
-        reply_markup=keyboard
+    await edit_current_screen(
+        callback,
+        text,
+        keyboard
     )
+
+    await callback.answer()
 
 
 @router.callback_query(F.data == "categories:add")
-async def start_add_category(callback: CallbackQuery, state: FSMContext):
+async def start_add_category(
+    callback: CallbackQuery,
+    state: FSMContext
+):
     language = get_user_language(callback.from_user.id)
 
     keyboard = InlineKeyboardMarkup(
@@ -867,11 +1655,12 @@ async def start_add_category(callback: CallbackQuery, state: FSMContext):
 
     await state.set_state(CategoryManagement.waiting_for_type)
 
-    await callback.message.answer(
+    await edit_current_screen(
+        callback,
         "Для какого типа операции добавить категорию?"
         if language == "ru"
         else "For which transaction type should the category be added?",
-        reply_markup=keyboard
+        keyboard
     )
 
     await callback.answer()
@@ -895,10 +1684,12 @@ async def choose_new_category_type(
     await state.update_data(category_type=operation_type)
     await state.set_state(CategoryManagement.waiting_for_name)
 
-    await callback.message.edit_text(
+    await edit_current_screen(
+        callback,
         "Введи название новой категории (до 40 символов):"
         if language == "ru"
-        else "Enter the new category name (up to 40 characters):"
+        else "Enter the new category name (up to 40 characters):",
+        home_keyboard(language)
     )
 
     await callback.answer()
@@ -913,35 +1704,55 @@ async def cancel_category_management(
 
     await state.clear()
 
-    await callback.message.edit_text(
-        "Действие отменено."
-        if language == "ru"
-        else "Action cancelled."
+    text, keyboard = build_categories_view(
+        callback.from_user.id,
+        language
+    )
+
+    await edit_current_screen(
+        callback,
+        text,
+        keyboard
     )
 
     await callback.answer()
 
 
 @router.message(CategoryManagement.waiting_for_name)
-async def save_new_category(message: Message, state: FSMContext):
+async def save_new_category(
+    message: Message,
+    state: FSMContext
+):
     telegram_id = message.from_user.id
     language = get_user_language(telegram_id)
 
     category_name = message.text.strip() if message.text else ""
 
     if not category_name:
-        await message.answer(
-            "Название категории не может быть пустой."
+        await delete_user_message(message)
+
+        await edit_screen(
+            message.bot,
+            telegram_id,
+            message.chat.id,
+            "Название категории не может быть пустым."
             if language == "ru"
-            else "Category name cannot be empty."
+            else "Category name cannot be empty.",
+            home_keyboard(language)
         )
         return
 
     if len(category_name) > 40:
-        await message.answer(
+        await delete_user_message(message)
+
+        await edit_screen(
+            message.bot,
+            telegram_id,
+            message.chat.id,
             "Название категории должно быть не длиннее 40 символов."
             if language == "ru"
-            else "Category name must be 40 characters or fewer."
+            else "Category name must be 40 characters or fewer.",
+            home_keyboard(language)
         )
         return
 
@@ -961,7 +1772,6 @@ async def save_new_category(message: Message, state: FSMContext):
             (telegram_id, operation_type, category_name)
         )
 
-        # Если категория была удалена ранее — активируем её снова.
         connection.execute(
             """
             UPDATE categories
@@ -972,18 +1782,23 @@ async def save_new_category(message: Message, state: FSMContext):
         )
 
     await state.clear()
+    await delete_user_message(message)
 
-    await message.answer(
+    text, keyboard = build_categories_view(
+        telegram_id,
+        language
+    )
+
+    await edit_screen(
+        message.bot,
+        telegram_id,
+        message.chat.id,
         (
-            f"Категория «{category_name}» добавлена."
+            f"Категория «{category_name}» добавлена.\n\n{text}"
             if language == "ru"
-            else f"Category '{category_name}' has been added."
-        )
-        + (
-            "\nИспользуй /categories, чтобы посмотреть список."
-            if language == "ru"
-            else "\nUse /categories to view the list."
-        )
+            else f"Category '{category_name}' has been added.\n\n{text}"
+        ),
+        keyboard
     )
 
 
@@ -1031,16 +1846,28 @@ async def show_categories_to_delete(callback: CallbackQuery):
 
     buttons.append([
         InlineKeyboardButton(
-            text="❌ Отмена" if language == "ru" else "❌ Cancel",
-            callback_data="categories:cancel"
+            text="◀️ Назад" if language == "ru" else "◀️ Back",
+            callback_data="menu:categories"
         )
     ])
 
-    await callback.message.answer(
+    buttons.append([
+        InlineKeyboardButton(
+            text="🏠 Главное меню" if language == "ru" else "🏠 Main menu",
+            callback_data="menu:home"
+        )
+    ])
+
+    text = (
         "Выбери категорию для удаления. История операций сохранится:"
         if language == "ru"
-        else "Choose a category to delete. Transaction history will be preserved:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons)
+        else "Choose a category to delete. Transaction history will be preserved:"
+    )
+
+    await edit_current_screen(
+        callback,
+        text,
+        InlineKeyboardMarkup(inline_keyboard=buttons)
     )
 
     await callback.answer()
@@ -1080,8 +1907,6 @@ async def remove_custom_category(callback: CallbackQuery):
             )
             return
 
-        # Не удаляем строку из базы, а помечаем категорию неактивной.
-        # Старые операции остаются в истории.
         connection.execute(
             """
             UPDATE categories
@@ -1091,14 +1916,24 @@ async def remove_custom_category(callback: CallbackQuery):
             (category_id, telegram_id)
         )
 
-    await callback.message.edit_text(
-        (
-            f"Категория «{category_label(language, category['name'])}» удалена. "
-            "Старые операции сохранены."
-            if language == "ru"
-            else f"Category '{category_label(language, category['name'])}' deleted. "
-            "Previous transactions were preserved."
-        )
+    text, keyboard = build_categories_view(
+        telegram_id,
+        language
+    )
+
+    confirmation = (
+        f"Категория «{category_label(language, category['name'])}» удалена. "
+        "Старые операции сохранены.\n\n"
+        if language == "ru"
+        else
+        f"Category '{category_label(language, category['name'])}' deleted. "
+        "Previous transactions were preserved.\n\n"
+    )
+
+    await edit_current_screen(
+        callback,
+        confirmation + text,
+        keyboard
     )
 
     await callback.answer()
@@ -1108,149 +1943,217 @@ async def remove_custom_category(callback: CallbackQuery):
 # Добавление финансовых операций
 # --------------------------------------------------
 
-@router.message(Command("add", "добавить"))
-async def add_handler(message: Message, state: FSMContext):
-    telegram_id = message.from_user.id
+@router.callback_query(F.data == "menu:add")
+async def menu_add_callback(
+    callback: CallbackQuery,
+    state: FSMContext
+):
+    language = get_user_language(callback.from_user.id)
+
+    await state.clear()
+    await state.set_state(AddOperation.waiting_for_type)
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="💰 Доход" if language == "ru" else "💰 Income",
+                    callback_data="add:type:income"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="💸 Расход" if language == "ru" else "💸 Expense",
+                    callback_data="add:type:expense"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Отмена" if language == "ru" else "❌ Cancel",
+                    callback_data="add:cancel"
+                )
+            ]
+        ]
+    )
+
+    await edit_current_screen(
+        callback,
+        "Выбери тип операции:"
+        if language == "ru"
+        else "Choose transaction type:",
+        keyboard
+    )
+
+    await callback.answer()
+
+
+@router.callback_query(
+    AddOperation.waiting_for_type,
+    F.data.startswith("add:type:")
+)
+async def choose_operation_type(
+    callback: CallbackQuery,
+    state: FSMContext
+):
+    telegram_id = callback.from_user.id
     language = get_user_language(telegram_id)
 
-    parts = message.text.split(maxsplit=3)
-
-    if len(parts) == 1:
-        await state.set_state(AddOperation.waiting_for_type)
-
-        await message.answer(
-            "Выбери тип операции:" if language == "ru"
-            else "Choose transaction type:",
-            reply_markup=add_type_keyboard(language)
-        )
-        return
-
-    if len(parts) < 4:
-        await message.answer(get_text(language, "invalid_format"))
-        return
-
-    operation_type = parts[1].lower()
+    operation_type = callback.data.rsplit(":", 1)[1]
 
     if operation_type not in ("income", "expense"):
-        await message.answer(get_text(language, "invalid_type"))
+        await callback.answer()
         return
 
-    try:
-        amount = Decimal(parts[2].replace(",", "."))
-
-        if not amount.is_finite() or amount <= 0:
-            raise InvalidOperation
-
-        if amount != amount.quantize(Decimal("0.01")):
-            raise InvalidOperation
-
-        amount_kopecks = int(amount * 100)
-
-        operation_id = save_user_operation(
-            telegram_id,
-            operation_type,
-            amount_kopecks,
-            parts[3].strip(),
-        )
-
-    except (InvalidOperation, ValueError):
-        await message.answer(get_text(language, "positive_amount"))
-        return
-
-    await message.answer(
-        f"{get_text(language, 'add_success')}\n"
-        f"{get_text(language, 'operation_id')}: {operation_id}\n"
-        f"{get_text(language, 'amount')}: {format_money(amount_kopecks)}\n"
-        f"{get_text(language, 'category')}: "
-        f"{get_category_text(language, parts[3].strip())}"
-    )
-
-
-@router.message(
-    AddOperation.waiting_for_type,
-    F.text.in_(["💰 Доход", "💰 Income"])
-)
-async def choose_income(message: Message, state: FSMContext):
-    language = get_user_language(message.from_user.id)
-
-    await state.update_data(operation_type="income")
+    await state.update_data(operation_type=operation_type)
     await state.set_state(AddOperation.waiting_for_amount)
 
-    await message.answer(
-        "Введи сумму дохода:" if language == "ru"
-        else "Enter income amount:",
-        reply_markup=cancel_keyboard(language)
+    text = (
+        "Введи сумму дохода:"
+        if operation_type == "income"
+        else "Введи сумму расхода:"
+    ) if language == "ru" else (
+        "Enter income amount:"
+        if operation_type == "income"
+        else "Enter expense amount:"
     )
 
-
-@router.message(
-    AddOperation.waiting_for_type,
-    F.text.in_(["💸 Расход", "💸 Expense"])
-)
-async def choose_expense(message: Message, state: FSMContext):
-    language = get_user_language(message.from_user.id)
-
-    await state.update_data(operation_type="expense")
-    await state.set_state(AddOperation.waiting_for_amount)
-
-    await message.answer(
-        "Введи сумму расхода:" if language == "ru"
-        else "Enter expense amount:",
-        reply_markup=cancel_keyboard(language)
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="❌ Отмена" if language == "ru" else "❌ Cancel",
+                    callback_data="add:cancel"
+                )
+            ]
+        ]
     )
+
+    await edit_current_screen(
+        callback,
+        text,
+        keyboard
+    )
+
+    await callback.answer()
 
 
 @router.message(AddOperation.waiting_for_amount)
-async def enter_amount(message: Message, state: FSMContext):
-    language = get_user_language(message.from_user.id)
+async def enter_amount(
+    message: Message,
+    state: FSMContext
+):
+    telegram_id = message.from_user.id
+    language = get_user_language(telegram_id)
 
     try:
         amount = Decimal(message.text.replace(",", "."))
     except (InvalidOperation, AttributeError):
-        await message.answer(
+        await delete_user_message(message)
+
+        await edit_screen(
+            message.bot,
+            telegram_id,
+            message.chat.id,
             "Введи корректную сумму, например 1500 или 250.50."
             if language == "ru"
-            else "Enter a valid amount, for example 1500 or 250.50."
+            else "Enter a valid amount, for example 1500 or 250.50.",
+            home_keyboard(language)
         )
         return
 
     if not amount.is_finite() or amount <= 0:
-        await message.answer(
+        await delete_user_message(message)
+
+        await edit_screen(
+            message.bot,
+            telegram_id,
+            message.chat.id,
             "Сумма должна быть больше нуля."
             if language == "ru"
-            else "Amount must be greater than zero."
+            else "Amount must be greater than zero.",
+            home_keyboard(language)
+        )
+        return
+
+    if amount > Decimal("100000000"):
+        await delete_user_message(message)
+
+        await edit_screen(
+            message.bot,
+            telegram_id,
+            message.chat.id,
+            "Максимальная сумма одной операции — 100 000 000 руб."
+            if language == "ru"
+            else "The maximum transaction amount is 100,000,000 RUB.",
+            home_keyboard(language)
         )
         return
 
     if amount != amount.quantize(Decimal("0.01")):
-        await message.answer(
+        await delete_user_message(message)
+
+        await edit_screen(
+            message.bot,
+            telegram_id,
+            message.chat.id,
             "Можно указать не более двух знаков после запятой."
             if language == "ru"
-            else "Use no more than two decimal places."
+            else "Use no more than two decimal places.",
+            home_keyboard(language)
         )
         return
 
-    await state.update_data(amount_kopecks=int(amount * 100))
+    await state.update_data(
+        amount_kopecks=int(amount * 100)
+    )
 
     data = await state.get_data()
 
     categories = get_categories(
-        message.from_user.id,
+        telegram_id,
         data["operation_type"]
     )
 
     await state.set_state(AddOperation.waiting_for_category)
+    await delete_user_message(message)
 
-    await message.answer(
-        "Выбери категорию:" if language == "ru"
+    await edit_screen(
+        message.bot,
+        telegram_id,
+        message.chat.id,
+        "Выбери категорию:"
+        if language == "ru"
         else "Choose a category:",
-        reply_markup=ReplyKeyboardRemove()
+        category_keyboard(categories, language)
     )
 
-    await message.answer(
-        "Категории:" if language == "ru" else "Categories:",
-        reply_markup=category_keyboard(categories, language)
-    )
+
+def category_keyboard(categories, language):
+    buttons = []
+
+    for category in categories:
+        buttons.append([
+            InlineKeyboardButton(
+                text=category_label(language, category["name"]),
+                callback_data=f"category:{category['id']}"
+            )
+        ])
+
+    buttons.append([
+        InlineKeyboardButton(
+            text=category_label(language, "➕ Добавить категорию"),
+            callback_data="category:new"
+        )
+    ])
+
+    buttons.append([
+        InlineKeyboardButton(
+            text=category_label(language, "❌ Отмена"),
+            callback_data="category:cancel"
+        )
+    ])
+
+    return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
 @router.callback_query(
@@ -1269,22 +2172,38 @@ async def choose_category_callback(
     if action == "cancel":
         await state.clear()
 
-        await callback.message.edit_text(
+        await show_home(
+            callback.bot,
+            telegram_id,
+            callback.message.chat.id,
+            callback.message
+        )
+
+        await callback.answer(
             "Добавление операции отменено."
             if language == "ru"
             else "Transaction cancelled."
         )
-
-        await callback.answer()
         return
 
     if action == "new":
         await state.set_state(AddOperation.waiting_for_custom_category)
 
-        await callback.message.edit_text(
+        await edit_current_screen(
+            callback,
             "Введи название новой категории:"
             if language == "ru"
-            else "Enter the new category name:"
+            else "Enter the new category name:",
+            InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="❌ Отмена" if language == "ru" else "❌ Cancel",
+                            callback_data="add:cancel"
+                        )
+                    ]
+                ]
+            )
         )
 
         await callback.answer()
@@ -1296,6 +2215,19 @@ async def choose_category_callback(
         await callback.answer()
         return
 
+    data = await state.get_data()
+    operation_type = data.get("operation_type")
+
+    if operation_type not in ("income", "expense"):
+        await state.clear()
+        await callback.answer(
+            "Сессия добавления истекла. Начни заново."
+            if language == "ru"
+            else "Session expired. Please start again.",
+            show_alert=True
+        )
+        return
+
     with get_connection() as connection:
         category = connection.execute(
             """
@@ -1303,39 +2235,44 @@ async def choose_category_callback(
             FROM categories
             WHERE id = ?
               AND telegram_id = ?
+              AND type = ?
               AND is_active = 1
             """,
-            (category_id, telegram_id)
+            (category_id, telegram_id, operation_type)
         ).fetchone()
 
     if not category:
         await callback.answer(
-            "Категория не найдена.",
+            "Категория не найдена."
+            if language == "ru"
+            else "Category not found.",
             show_alert=True
         )
         return
 
-    data = await state.get_data()
-
     operation_id = save_user_operation(
         telegram_id,
-        data["operation_type"],
+        operation_type,
         data["amount_kopecks"],
         category["name"],
     )
 
     await state.clear()
 
-    await callback.message.edit_text(
-        f"{get_text(language, 'add_success')}\n"
-        f"{get_text(language, 'operation_id')}: {operation_id}\n"
-        f"{get_text(language, 'amount')}: "
-        f"{format_money(data['amount_kopecks'])}\n"
-        f"{get_text(language, 'category')}: "
-        f"{category_label(language, category['name'])}"
+    await show_home(
+        callback.bot,
+        telegram_id,
+        callback.message.chat.id,
+        callback.message
     )
 
-    await callback.answer()
+    await callback.answer(
+        (
+            f"Операция #{operation_id} добавлена."
+            if language == "ru"
+            else f"Transaction #{operation_id} added."
+        )
+    )
 
 
 @router.message(AddOperation.waiting_for_custom_category)
@@ -1349,18 +2286,30 @@ async def enter_custom_category(
     category_name = message.text.strip() if message.text else ""
 
     if not category_name:
-        await message.answer(
+        await delete_user_message(message)
+
+        await edit_screen(
+            message.bot,
+            telegram_id,
+            message.chat.id,
             "Название категории не может быть пустым."
             if language == "ru"
-            else "Category name cannot be empty."
+            else "Category name cannot be empty.",
+            home_keyboard(language)
         )
         return
 
     if len(category_name) > 40:
-        await message.answer(
+        await delete_user_message(message)
+
+        await edit_screen(
+            message.bot,
+            telegram_id,
+            message.chat.id,
             "Название категории должно быть не длиннее 40 символов."
             if language == "ru"
-            else "Category name must be 40 characters or fewer."
+            else "Category name must be 40 characters or fewer.",
+            home_keyboard(language)
         )
         return
 
@@ -1406,46 +2355,85 @@ async def enter_custom_category(
     )
 
     await state.clear()
+    await delete_user_message(message)
 
-    await message.answer(
-        f"{get_text(language, 'add_success')}\n"
-        f"{get_text(language, 'operation_id')}: {operation_id}\n"
-        f"{get_text(language, 'amount')}: "
-        f"{format_money(data['amount_kopecks'])}\n"
-        f"{get_text(language, 'category')}: "
-        f"{get_category_text(language, category['name'])}",
-        reply_markup=ReplyKeyboardRemove()
+    await show_home(
+        message.bot,
+        telegram_id,
+        message.chat.id
     )
 
 
-@router.message(
-    AddOperation.waiting_for_type,
-    F.text.in_(["❌ Отмена", "❌ Cancel"])
-)
-@router.message(
-    AddOperation.waiting_for_amount,
-    F.text.in_(["❌ Отмена", "❌ Cancel"])
-)
-async def cancel_add(message: Message, state: FSMContext):
-    language = get_user_language(message.from_user.id)
+@router.callback_query(F.data == "add:cancel")
+async def cancel_add_callback(
+    callback: CallbackQuery,
+    state: FSMContext
+):
+    language = get_user_language(callback.from_user.id)
+    telegram_id = callback.from_user.id
 
     await state.clear()
 
-    await message.answer(
+    await show_home(
+        callback.bot,
+        telegram_id,
+        callback.message.chat.id,
+        callback.message
+    )
+
+    await callback.answer(
         "Добавление операции отменено."
         if language == "ru"
-        else "Transaction cancelled.",
-        reply_markup=ReplyKeyboardRemove()
+        else "Transaction cancelled."
     )
 
 
 # --------------------------------------------------
-# Переключение языка
+# Настройки и переключение языка
 # --------------------------------------------------
 
-@router.message(Command("language", "язык"))
-async def language_handler(message: Message):
-    language = get_user_language(message.from_user.id)
+@router.callback_query(F.data == "menu:settings")
+async def menu_settings_callback(callback: CallbackQuery):
+    language = get_user_language(callback.from_user.id)
+
+    if language == "ru":
+        text = "⚙️ Настройки\n\nВыбери язык интерфейса:"
+        language_text = "🌐 Изменить язык"
+        home_text = "🏠 Главное меню"
+    else:
+        text = "⚙️ Settings\n\nChoose interface language:"
+        language_text = "🌐 Change language"
+        home_text = "🏠 Main menu"
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=language_text,
+                    callback_data="settings:language"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=home_text,
+                    callback_data="menu:home"
+                )
+            ]
+        ]
+    )
+
+    await edit_current_screen(
+        callback,
+        text,
+        keyboard
+    )
+
+    await callback.answer()
+
+
+@router.callback_query(F.data == "settings:language")
+async def settings_language_callback(callback: CallbackQuery):
+    language = get_user_language(callback.from_user.id)
 
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -1458,14 +2446,25 @@ async def language_handler(message: Message):
                     text="🇬🇧 English",
                     callback_data="language:en"
                 )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="◀️ Назад" if language == "ru" else "◀️ Back",
+                    callback_data="menu:settings"
+                )
             ]
         ]
     )
 
-    await message.answer(
-        get_text(language, "language_prompt"),
-        reply_markup=keyboard
+    await edit_current_screen(
+        callback,
+        "Выбери язык интерфейса:"
+        if language == "ru"
+        else "Choose interface language:",
+        keyboard
     )
+
+    await callback.answer()
 
 
 @router.callback_query(F.data.startswith("language:"))
@@ -1476,10 +2475,310 @@ async def language_callback(callback: CallbackQuery):
         await callback.answer()
         return
 
-    set_user_language(callback.from_user.id, language)
+    set_user_language(
+        callback.from_user.id,
+        language
+    )
 
-    await callback.message.edit_text(
-        get_text(language, "language_changed")
+    await show_home(
+        callback.bot,
+        callback.from_user.id,
+        callback.message.chat.id,
+        callback.message
+    )
+
+    await callback.answer(
+        "Язык изменён."
+        if language == "ru"
+        else "Language changed."
+    )
+
+
+# --------------------------------------------------
+# Главное меню и совместимость с командами
+# --------------------------------------------------
+
+@router.message(Command("start", "старт"))
+async def start_handler(message: Message, state: FSMContext):
+    telegram_id = message.from_user.id
+    chat_id = message.chat.id
+
+    await state.clear()
+    await delete_user_message(message)
+
+    # Удаляем предыдущее главное меню
+    old_message = get_menu_message(telegram_id)
+
+    if old_message:
+        old_chat_id, old_message_id = old_message
+
+        try:
+            await message.bot.delete_message(
+                chat_id=old_chat_id,
+                message_id=old_message_id,
+            )
+        except TelegramBadRequest:
+            pass
+
+    language = get_user_language(telegram_id)
+
+    text, keyboard = build_home_view(
+        telegram_id,
+        language
+    )
+
+    # Отправляем новое главное меню
+    new_message = await message.bot.send_message(
+        chat_id=chat_id,
+        text=text,
+        reply_markup=keyboard,
+    )
+
+    # Сохраняем ID нового меню
+    save_menu_message(
+        telegram_id,
+        new_message.chat.id,
+        new_message.message_id
+    )
+
+    print(
+        f"FinBot: новое главное меню отправлено. "
+        f"chat_id={new_message.chat.id}, "
+        f"message_id={new_message.message_id}"
+    )
+
+@router.callback_query(F.data == "menu:home")
+async def menu_home_callback(
+    callback: CallbackQuery,
+    state: FSMContext
+):
+    await state.clear()
+
+    await show_home(
+        callback.bot,
+        callback.from_user.id,
+        callback.message.chat.id,
+        callback.message
     )
 
     await callback.answer()
+
+
+@router.message(Command("balance", "баланс"))
+async def balance_handler(message: Message):
+    telegram_id = message.from_user.id
+
+    await delete_user_message(message)
+
+    # Показываем главное меню с актуальным балансом
+    await show_home(
+        message.bot,
+        telegram_id,
+        message.chat.id
+    )
+
+@router.message(Command("history", "история"))
+async def history_handler(message: Message):
+    telegram_id = message.from_user.id
+    language = get_user_language(telegram_id)
+
+    now = datetime.now().astimezone()
+
+    text, keyboard = build_history_view(
+        telegram_id,
+        language,
+        now.year,
+        now.month
+    )
+
+    await delete_user_message(message)
+
+    await edit_screen(
+        message.bot,
+        telegram_id,
+        message.chat.id,
+        text,
+        keyboard
+    )
+
+
+@router.message(Command("categories", "категории"))
+async def categories_handler(message: Message):
+    telegram_id = message.from_user.id
+    language = get_user_language(telegram_id)
+
+    text, keyboard = build_categories_view(
+        telegram_id,
+        language
+    )
+
+    await delete_user_message(message)
+
+    await edit_screen(
+        message.bot,
+        telegram_id,
+        message.chat.id,
+        text,
+        keyboard
+    )
+
+
+@router.message(Command("language", "язык"))
+async def language_handler(message: Message):
+    telegram_id = message.from_user.id
+    language = get_user_language(telegram_id)
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🇷🇺 Русский",
+                    callback_data="language:ru"
+                ),
+                InlineKeyboardButton(
+                    text="🇬🇧 English",
+                    callback_data="language:en"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🏠 Главное меню" if language == "ru" else "🏠 Main menu",
+                    callback_data="menu:home"
+                )
+            ]
+        ]
+    )
+
+    await delete_user_message(message)
+
+    await edit_screen(
+        message.bot,
+        telegram_id,
+        message.chat.id,
+        get_text(language, "language_prompt"),
+        keyboard
+    )
+
+
+@router.message(Command("add", "добавить"))
+async def add_handler(
+    message: Message,
+    state: FSMContext
+):
+    """
+    Поддерживает старый формат:
+    /add income 1500 Зарплата
+
+    Если аргументы не переданы, открывает новый интерфейс добавления.
+    """
+
+    telegram_id = message.from_user.id
+    language = get_user_language(telegram_id)
+
+    parts = message.text.split(maxsplit=3)
+
+    if len(parts) == 1:
+        await state.clear()
+        await state.set_state(AddOperation.waiting_for_type)
+
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="💰 Доход" if language == "ru" else "💰 Income",
+                        callback_data="add:type:income"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="💸 Расход" if language == "ru" else "💸 Expense",
+                        callback_data="add:type:expense"
+                    )
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="❌ Отмена" if language == "ru" else "❌ Cancel",
+                        callback_data="add:cancel"
+                    )
+                ]
+            ]
+        )
+
+        await delete_user_message(message)
+
+        await edit_screen(
+            message.bot,
+            telegram_id,
+            message.chat.id,
+            "Выбери тип операции:"
+            if language == "ru"
+            else "Choose transaction type:",
+            keyboard
+        )
+        return
+
+    if len(parts) < 4:
+        await delete_user_message(message)
+
+        await edit_screen(
+            message.bot,
+            telegram_id,
+            message.chat.id,
+            get_text(language, "invalid_format"),
+            home_keyboard(language)
+        )
+        return
+
+    operation_type = parts[1].lower()
+
+    if operation_type not in ("income", "expense"):
+        await delete_user_message(message)
+
+        await edit_screen(
+            message.bot,
+            telegram_id,
+            message.chat.id,
+            get_text(language, "invalid_type"),
+            home_keyboard(language)
+        )
+        return
+
+    try:
+        amount = Decimal(parts[2].replace(",", "."))
+
+        if (
+            not amount.is_finite()
+            or amount <= 0
+            or amount > Decimal("100000000")
+            or amount != amount.quantize(Decimal("0.01"))
+        ):
+            raise InvalidOperation
+
+        amount_kopecks = int(amount * 100)
+
+        operation_id = save_user_operation(
+            telegram_id,
+            operation_type,
+            amount_kopecks,
+            parts[3].strip(),
+        )
+
+    except (InvalidOperation, ValueError):
+        await delete_user_message(message)
+
+        await edit_screen(
+            message.bot,
+            telegram_id,
+            message.chat.id,
+            get_text(language, "positive_amount"),
+            home_keyboard(language)
+        )
+        return
+
+    await delete_user_message(message)
+
+    await show_home(
+        message.bot,
+        telegram_id,
+        message.chat.id
+    )

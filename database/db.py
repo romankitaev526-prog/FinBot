@@ -59,12 +59,6 @@ def init_db():
                         "Миграция старых операций остановлена."
                     )
 
-                created_at_expression = (
-                    "created_at"
-                    if "created_at" in columns
-                    else "?"
-                )
-
                 connection.execute("""
                     CREATE TABLE operations_new (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -159,6 +153,24 @@ def init_db():
             )
         """)
 
+        # Migration: store the main menu message identifiers.
+        settings_columns = {
+            row["name"]
+            for row in connection.execute(
+                "PRAGMA table_info(user_settings)"
+            )
+        }
+
+        if "menu_chat_id" not in settings_columns:
+            connection.execute(
+                "ALTER TABLE user_settings ADD COLUMN menu_chat_id INTEGER"
+            )
+
+        if "menu_message_id" not in settings_columns:
+            connection.execute(
+                "ALTER TABLE user_settings ADD COLUMN menu_message_id INTEGER"
+            )
+
         connection.execute("""
             CREATE TABLE IF NOT EXISTS categories (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -198,3 +210,42 @@ def set_user_language(telegram_id, language):
             """,
             (telegram_id, language)
         )
+
+
+def save_menu_message(telegram_id, chat_id, message_id):
+    with get_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO user_settings (
+                telegram_id,
+                menu_chat_id,
+                menu_message_id
+            )
+            VALUES (?, ?, ?)
+            ON CONFLICT(telegram_id)
+            DO UPDATE SET
+                menu_chat_id = excluded.menu_chat_id,
+                menu_message_id = excluded.menu_message_id
+            """,
+            (telegram_id, chat_id, message_id)
+        )
+
+
+def get_menu_message(telegram_id):
+    with get_connection() as connection:
+        result = connection.execute(
+            """
+            SELECT menu_chat_id, menu_message_id
+            FROM user_settings
+            WHERE telegram_id = ?
+            """,
+            (telegram_id,)
+        ).fetchone()
+
+        if not result:
+            return None
+
+        if result["menu_chat_id"] is None or result["menu_message_id"] is None:
+            return None
+
+        return result["menu_chat_id"], result["menu_message_id"]
