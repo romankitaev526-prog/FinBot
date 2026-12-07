@@ -165,3 +165,96 @@ def get_expense_statistics(telegram_id=None):
         return connection.execute(
             query, parameters
         ).fetchall()
+
+
+def get_monthly_statistics(telegram_id, year, month):
+    """
+    Возвращает статистику пользователя за календарный месяц.
+
+    Суммы хранятся и возвращаются в копейках.
+    Месяц определяется по локальной дате в начале created_at,
+    без преобразования часового пояса SQLite.
+    """
+
+    if not 1 <= month <= 12:
+        raise ValueError("Месяц должен быть от 1 до 12.")
+
+    month_key = f"{year:04d}-{month:02d}"
+
+    with get_connection() as connection:
+        totals = connection.execute(
+            """
+            SELECT
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN type = 'income'
+                            THEN amount_kopecks
+                            ELSE 0
+                        END
+                    ),
+                    0
+                ) AS income,
+
+                COALESCE(
+                    SUM(
+                        CASE
+                            WHEN type = 'expense'
+                            THEN amount_kopecks
+                            ELSE 0
+                        END
+                    ),
+                    0
+                ) AS expense
+
+            FROM operations
+            WHERE telegram_id = ?
+              AND substr(created_at, 1, 7) = ?
+            """,
+            (telegram_id, month_key)
+        ).fetchone()
+
+        categories = connection.execute(
+            """
+            SELECT
+                category,
+                SUM(amount_kopecks) AS total
+            FROM operations
+            WHERE telegram_id = ?
+              AND type = 'expense'
+              AND substr(created_at, 1, 7) = ?
+            GROUP BY category
+            ORDER BY total DESC
+            """,
+            (telegram_id, month_key)
+        ).fetchall()
+
+    return {
+        "income": totals["income"],
+        "expense": totals["expense"],
+        "balance": totals["income"] - totals["expense"],
+        "categories": categories,
+    }
+
+def delete_month_operations(telegram_id, year, month):
+    """
+    Удаляет все операции пользователя за указанный месяц.
+    Возвращает количество удалённых операций.
+    """
+
+    if not 1 <= month <= 12:
+        raise ValueError("Месяц должен быть от 1 до 12.")
+
+    month_key = f"{year:04d}-{month:02d}"
+
+    with get_connection() as connection:
+        cursor = connection.execute(
+            """
+            DELETE FROM operations
+            WHERE telegram_id = ?
+              AND substr(created_at, 1, 7) = ?
+            """,
+            (telegram_id, month_key)
+        )
+
+        return cursor.rowcount

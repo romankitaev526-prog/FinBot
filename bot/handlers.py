@@ -21,6 +21,8 @@ from services.finance import (
     calculate_balance,
     format_money,
     add_operation,
+    get_monthly_statistics,
+    delete_month_operations,
 )
 
 from services.translations import get_text, get_category_text
@@ -350,12 +352,14 @@ def main_menu_keyboard(language):
     if language == "ru":
         balance_text = "💰 Баланс"
         history_text = "📅 История"
+        statistics_text = "📊 Статистика"
         add_text = "➕ Добавить операцию"
         categories_text = "📂 Категории"
         settings_text = "⚙️ Настройки"
     else:
         balance_text = "💰 Balance"
         history_text = "📅 History"
+        statistics_text = "📊 Statistics"
         add_text = "➕ Add transaction"
         categories_text = "📂 Categories"
         settings_text = "⚙️ Settings"
@@ -371,6 +375,12 @@ def main_menu_keyboard(language):
                     text=history_text,
                     callback_data="menu:history"
                 ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=statistics_text,
+                    callback_data="menu:statistics"
+                )
             ],
             [
                 InlineKeyboardButton(
@@ -481,6 +491,377 @@ def build_balance_view(telegram_id, language):
 
     return text, home_keyboard(language)
 
+
+def build_statistics_view(telegram_id, language, year, month):
+    # Предыдущий месяц
+    if month == 1:
+        previous_year = year - 1
+        previous_month = 12
+    else:
+        previous_year = year
+        previous_month = month - 1
+
+    current = get_monthly_statistics(telegram_id, year, month)
+    previous = get_monthly_statistics(
+        telegram_id,
+        previous_year,
+        previous_month
+    )
+
+    months_ru = [
+        "Январь", "Февраль", "Март", "Апрель",
+        "Май", "Июнь", "Июль", "Август",
+        "Сентябрь", "Октябрь", "Ноябрь", "Декабрь"
+    ]
+
+    months_en = [
+        "January", "February", "March", "April",
+        "May", "June", "July", "August",
+        "September", "October", "November", "December"
+    ]
+
+    month_name = (
+        months_ru[month - 1]
+        if language == "ru"
+        else months_en[month - 1]
+    )
+
+    def format_change(value):
+        sign = "+" if value > 0 else ""
+        return f"{sign}{format_money(value)}"
+
+    def format_percent(current_value, previous_value):
+        if previous_value == 0:
+            if current_value == 0:
+                return "0%"
+            return "новое" if language == "ru" else "new"
+
+        percent = (
+            (current_value - previous_value)
+            / abs(previous_value) * 100
+        )
+        sign = "+" if percent > 0 else ""
+        return f"{sign}{percent:.1f}%"
+
+    income_change = current["income"] - previous["income"]
+    expense_change = current["expense"] - previous["expense"]
+    balance_change = current["balance"] - previous["balance"]
+
+    if language == "ru":
+        lines = [
+            "📊 Статистика",
+            "",
+            f"📅 {month_name} {year}",
+            "",
+            f"🟢 Доходы: {format_money(current['income'])}",
+            f"🔴 Расходы: {format_money(current['expense'])}",
+            f"💰 Разница: {format_money(current['balance'])}",
+            "",
+            "📂 Расходы по категориям:"
+        ]
+    else:
+        lines = [
+            "📊 Statistics",
+            "",
+            f"📅 {month_name} {year}",
+            "",
+            f"🟢 Income: {format_money(current['income'])}",
+            f"🔴 Expenses: {format_money(current['expense'])}",
+            f"💰 Net: {format_money(current['balance'])}",
+            "",
+            "📂 Expenses by category:"
+        ]
+
+    categories = current["categories"]
+
+    if categories:
+        max_category = max(item["total"] for item in categories)
+
+        for item in categories:
+            amount = item["total"]
+            category = item["category"]
+
+            bar_length = (
+                max(1, round(amount / max_category * 10))
+                if amount > 0
+                else 0
+            )
+            bar_length = min(bar_length, 10)
+
+            bar = "▰" * bar_length + "▱" * (10 - bar_length)
+
+            lines.append(
+                f"{category}: {format_money(amount)}\n"
+                f"{bar}"
+            )
+    else:
+        lines.append(
+            "Нет расходов" if language == "ru"
+            else "No expenses"
+        )
+
+    if language == "ru":
+        lines.extend([
+            "",
+            "📈 Сравнение с предыдущим месяцем:",
+            (
+                f"Доходы: {format_change(income_change)} "
+                f"({format_percent(current['income'], previous['income'])})"
+            ),
+            (
+                f"Расходы: {format_change(expense_change)} "
+                f"({format_percent(current['expense'], previous['expense'])})"
+            ),
+            ""
+        ])
+
+        if balance_change > 0:
+            lines.append(
+                f"🟢 Финансовый результат улучшился на "
+                f"{format_money(balance_change)}"
+            )
+        elif balance_change < 0:
+            lines.append(
+                f"🔴 Финансовый результат ухудшился на "
+                f"{format_money(abs(balance_change))}"
+            )
+        else:
+            lines.append("⚪ Финансовый результат не изменился")
+
+    else:
+        lines.extend([
+            "",
+            "📈 Compared with previous month:",
+            (
+                f"Income: {format_change(income_change)} "
+                f"({format_percent(current['income'], previous['income'])})"
+            ),
+            (
+                f"Expenses: {format_change(expense_change)} "
+                f"({format_percent(current['expense'], previous['expense'])})"
+            ),
+            ""
+        ])
+
+        if balance_change > 0:
+            lines.append(
+                f"🟢 Financial result improved by "
+                f"{format_money(balance_change)}"
+            )
+        elif balance_change < 0:
+            lines.append(
+                f"🔴 Financial result worsened by "
+                f"{format_money(abs(balance_change))}"
+            )
+        else:
+            lines.append("⚪ Financial result unchanged")
+
+    # Переключение месяцев
+    if month == 1:
+        prev_year = year - 1
+        prev_month = 12
+    else:
+        prev_year = year
+        prev_month = month - 1
+
+    if month == 12:
+        next_year = year + 1
+        next_month = 1
+    else:
+        next_year = year
+        next_month = month + 1
+
+    if language == "ru":
+        home_text = "🏠 Главное меню"
+        clear_text = "🗑 Очистить месяц"
+    else:
+        home_text = "🏠 Main menu"
+        clear_text = "🗑 Clear month"
+
+    keyboard_rows = [
+        [
+            InlineKeyboardButton(
+                text="◀️",
+                callback_data=(
+                    f"statistics:month:{prev_year}-{prev_month:02d}"
+                )
+            ),
+            InlineKeyboardButton(
+                text="▶️",
+                callback_data=(
+                    f"statistics:month:{next_year}-{next_month:02d}"
+                )
+            ),
+        ]
+    ]
+
+    # Кнопка очистки только для прошедших месяцев
+    now = datetime.now().astimezone()
+
+    if (year, month) <= (now.year, now.month):
+        keyboard_rows.append([
+            InlineKeyboardButton(
+                text=clear_text,
+                callback_data=f"statistics:clear:{year}-{month:02d}"
+            )
+        ])
+
+    keyboard_rows.append([
+        InlineKeyboardButton(
+            text=home_text,
+            callback_data="menu:home"
+        )
+    ])
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=keyboard_rows
+    )
+
+    return "\n".join(lines), keyboard
+
+
+@router.callback_query(F.data.startswith("statistics:clear:"))
+async def statistics_clear_callback(callback: CallbackQuery):
+    telegram_id = callback.from_user.id
+    language = get_user_language(telegram_id)
+
+    try:
+        year_month = callback.data.split(":")[2]
+        year, month = map(int, year_month.split("-"))
+
+        if not 1 <= month <= 12:
+            raise ValueError
+
+    except (ValueError, IndexError):
+        await callback.answer()
+        return
+
+    now = datetime.now().astimezone()
+
+    if (year, month) > (now.year, now.month):
+        await callback.answer(
+            "Нельзя очистить текущий или будущий месяц."
+            if language == "ru"
+            else "Cannot clear the current or a future month.",
+            show_alert=True
+        )
+        return
+
+    month_names_ru = [
+        "январь", "февраль", "март", "апрель",
+        "май", "июнь", "июль", "август",
+        "сентябрь", "октябрь", "ноябрь", "декабрь"
+    ]
+
+    month_names_en = [
+        "January", "February", "March", "April",
+        "May", "June", "July", "August",
+        "September", "October", "November", "December"
+    ]
+
+    month_name = (
+        month_names_ru[month - 1]
+        if language == "ru"
+        else month_names_en[month - 1]
+    )
+
+    if language == "ru":
+        text = (
+            "⚠️ Подтверждение очистки\n\n"
+            f"Удалить все операции за {month_name} {year}?\n\n"
+            "Это действие нельзя отменить."
+        )
+        confirm_text = "🗑 Да, удалить"
+        cancel_text = "❌ Отмена"
+    else:
+        text = (
+            "⚠️ Clear month confirmation\n\n"
+            f"Delete all operations for {month_name} {year}?\n\n"
+            "This action cannot be undone."
+        )
+        confirm_text = "🗑 Yes, delete"
+        cancel_text = "❌ Cancel"
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=confirm_text,
+                    callback_data=f"statistics:confirm_clear:{year}-{month:02d}"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=cancel_text,
+                    callback_data=f"statistics:month:{year}-{month:02d}"
+                )
+            ]
+        ]
+    )
+
+    await edit_current_screen(
+        callback,
+        text,
+        keyboard
+    )
+
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("statistics:confirm_clear:"))
+async def statistics_confirm_clear_callback(callback: CallbackQuery):
+    telegram_id = callback.from_user.id
+    language = get_user_language(telegram_id)
+
+    try:
+        year_month = callback.data.split(":")[2]
+        year, month = map(int, year_month.split("-"))
+
+        if not 1 <= month <= 12:
+            raise ValueError
+
+    except (ValueError, IndexError):
+        await callback.answer()
+        return
+
+    now = datetime.now().astimezone()
+
+    if (year, month) > (now.year, now.month):
+        await callback.answer(
+            "Нельзя очистить текущий или будущий месяц."
+            if language == "ru"
+            else "Cannot clear the current or a future month.",
+            show_alert=True
+        )
+        return
+
+    deleted_count = delete_month_operations(
+        telegram_id,
+        year,
+        month
+    )
+
+    text, keyboard = build_statistics_view(
+        telegram_id,
+        language,
+        year,
+        month
+    )
+
+    await edit_current_screen(
+        callback,
+        text,
+        keyboard
+    )
+
+    await callback.answer(
+        (
+            f"Удалено операций: {deleted_count}"
+            if language == "ru"
+            else f"Deleted operations: {deleted_count}"
+        ),
+        show_alert=True
+    )
 
 @router.callback_query(F.data == "menu:balance")
 async def menu_balance_callback(callback: CallbackQuery):
@@ -799,6 +1180,28 @@ async def menu_history_callback(callback: CallbackQuery):
 
     await callback.answer()
 
+@router.callback_query(F.data == "menu:statistics")
+async def menu_statistics_callback(callback: CallbackQuery):
+    telegram_id = callback.from_user.id
+    language = get_user_language(telegram_id)
+
+    now = datetime.now().astimezone()
+
+    text, keyboard = build_statistics_view(
+        telegram_id,
+        language,
+        now.year,
+        now.month
+    )
+
+    await edit_current_screen(
+        callback,
+        text,
+        keyboard
+    )
+
+    await callback.answer()
+
 
 @router.callback_query(F.data.startswith("history:month:"))
 async def history_month_callback(callback: CallbackQuery):
@@ -831,6 +1234,36 @@ async def history_month_callback(callback: CallbackQuery):
 
     await callback.answer()
 
+@router.callback_query(F.data.startswith("statistics:month:"))
+async def statistics_month_callback(callback: CallbackQuery):
+    telegram_id = callback.from_user.id
+    language = get_user_language(telegram_id)
+
+    try:
+        year_month = callback.data.split(":")[2]
+        year, month = map(int, year_month.split("-"))
+
+        if month < 1 or month > 12:
+            raise ValueError
+
+    except (ValueError, IndexError):
+        await callback.answer()
+        return
+
+    text, keyboard = build_statistics_view(
+        telegram_id,
+        language,
+        year,
+        month
+    )
+
+    await edit_current_screen(
+        callback,
+        text,
+        keyboard
+    )
+
+    await callback.answer()
 
 @router.callback_query(F.data.startswith("history:day:"))
 async def history_day_callback(callback: CallbackQuery):
