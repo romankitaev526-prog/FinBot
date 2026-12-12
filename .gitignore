@@ -1,10 +1,27 @@
-.venv/
-venv/
+﻿# Python
 __pycache__/
 *.py[cod]
+
+# Virtual environments
+.venv/
+.venv-*/
+venv/
+
+# Test cache
+.pytest_cache/
+
+# Local data and secrets
 *.db
 *.sqlite3
 .env
+
+# IDE and OS
 .idea/
 .DS_Store
 Thumbs.db
+
+# OCR experiment results
+test_receipts/results/
+
+# Private test receipts
+test_receipts/originals/
