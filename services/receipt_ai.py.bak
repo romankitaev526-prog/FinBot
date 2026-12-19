@@ -1,0 +1,279 @@
+﻿import asyncio
+import json
+import os
+import re
+from decimal import Decimal, InvalidOperation
+
+import aiohttp
+from dotenv import load_dotenv
+
+
+load_dotenv()
+
+DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
+DEEPSEEK_MODEL = "deepseek-chat"
+REQUEST_TIMEOUT = 90
+
+
+SYSTEM_PROMPT = """
+Ты — система анализа кассовых чеков, товарных накладных и бланков заказов.
+
+Твоя задача — извлечь информацию из текста, полученного OCR.
+
+Правила:
+
+1. Не придумывай отсутствующие данные.
+2. Не путай кассовый чек с бланком заказа или накладной.
+3. Извлекай каждую товарную позицию отдельно.
+4. amount — итоговая стоимость всей товарной позиции.
+5. Не используй цену за единицу вместо общей стоимости позиции.
+6. Количество и вес сохраняй отдельно, если они распознаны.
+7. Извлекай напечатанный итог документа, а не вычисляй его самостоятельно.
+8. Не путай итог с наличными, полученными от покупателя, и сдачей.
+9. Учитывай скидки, но не вычитай их повторно, если они уже включены в итог.
+10. Если значение не удалось определить, используй null.
+11. Если документ не является подтверждением покупки, не классифицируй его как кассовый чек.
+12. Не добавляй в список товаров оплату, сдачу, скидки и служебные строки.
+
+Верни исключительно JSON следующей структуры:
+
+{
+    "document_type": "receipt | order | invoice | other | unknown",
+    "store": null,
+    "date": null,
+    "time": null,
+    "total": null,
+    "payment_method": null,
+    "discount": null,
+    "items": [
+        {
+            "name": "Название товара",
+            "amount": 100.00,
+            "quantity": null,
+            "unit": null,
+            "category": null
+        }
+    ],
+    "confidence": 0.0,
+    "warnings": []
+}
+
+amount, total и discount должны быть числами или null.
+confidence — число от 0 до 1.
+"""
+
+
+def _validate_result(data):
+    if not isinstance(data, dict):
+        raise ValueError("Ответ AI не является JSON-объектом.")
+
+    allowed_types = {
+        "receipt",
+        "order",
+        "invoice",
+        "other",
+        "unknown",
+    }
+
+    document_type = data.get("document_type")
+
+    if document_type not in allowed_types:
+        raise ValueError(
+            f"Неизвестный тип документа: {document_type}"
+        )
+
+    items = data.get("items")
+
+    if not isinstance(items, list):
+        raise ValueError("Поле items должно быть списком.")
+
+    normalized_items = []
+
+    for index, item in enumerate(items, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(
+                f"Позиция {index} имеет неправильный формат."
+            )
+
+        name = item.get("name")
+        amount = item.get("amount")
+
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(
+                f"У позиции {index} отсутствует название."
+            )
+
+        if amount is not None:
+            try:
+                amount = Decimal(str(amount))
+            except (InvalidOperation, ValueError):
+                raise ValueError(
+                    f"Некорректная сумма позиции {index}."
+                )
+
+            if not amount.is_finite() or amount <= 0:
+                raise ValueError(
+                    f"Некорректная сумма позиции {index}."
+                )
+
+        normalized_items.append({
+            "name": name.strip(),
+            "amount": amount,
+            "quantity": item.get("quantity"),
+            "unit": item.get("unit"),
+            "category": item.get("category"),
+        })
+
+    total = data.get("total")
+
+    if total is not None:
+        try:
+            total = Decimal(str(total))
+        except (InvalidOperation, ValueError):
+            raise ValueError("Некорректный итог документа.")
+
+        if not total.is_finite() or total < 0:
+            raise ValueError("Итог документа не может быть отрицательным.")
+
+    discount = data.get("discount")
+
+    if discount is not None:
+        try:
+            discount = Decimal(str(discount))
+        except (InvalidOperation, ValueError):
+            raise ValueError("Некорректная скидка.")
+
+        if not discount.is_finite() or discount < 0:
+            raise ValueError("Некорректная скидка.")
+
+    confidence = data.get("confidence", 0)
+
+    try:
+        confidence = float(confidence)
+    except (ValueError, TypeError):
+        raise ValueError("Некорректная уверенность AI.")
+
+    if not 0 <= confidence <= 1:
+        raise ValueError("Уверенность должна быть от 0 до 1.")
+
+    warnings = data.get("warnings", [])
+
+    if not isinstance(warnings, list):
+        raise ValueError("Поле warnings должно быть списком.")
+
+    return {
+        "document_type": document_type,
+        "store": data.get("store"),
+        "date": data.get("date"),
+        "time": data.get("time"),
+        "total": total,
+        "payment_method": data.get("payment_method"),
+        "discount": discount,
+        "items": normalized_items,
+        "confidence": confidence,
+        "warnings": warnings,
+    }
+
+
+def _extract_json(content):
+    content = content.strip()
+
+    content = re.sub(
+        r"^```(?:json)?\s*",
+        "",
+        content,
+        flags=re.IGNORECASE,
+    )
+
+    content = re.sub(r"\s*```$", "", content)
+
+    return json.loads(content)
+
+
+async def analyze_receipt(ocr_text):
+    """
+    Отправляет OCR-текст в DeepSeek и возвращает
+    структурированную информацию о документе.
+    """
+
+    api_key = os.getenv("DEEPSEEK_API_KEY")
+
+    if not api_key:
+        raise RuntimeError(
+            "Не задан DEEPSEEK_API_KEY в файле .env."
+        )
+
+    if not isinstance(ocr_text, str) or not ocr_text.strip():
+        raise ValueError("OCR-текст пустой.")
+
+    timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    payload = {
+        "model": DEEPSEEK_MODEL,
+        "messages": [
+            {
+                "role": "system",
+                "content": SYSTEM_PROMPT,
+            },
+            {
+                "role": "user",
+                "content": (
+                    "Проанализируй следующий OCR-текст документа. "
+                    "Сохраняй суммы и названия максимально точно.\n\n"
+                    f"OCR-ТЕКСТ:\n{ocr_text}"
+                ),
+            },
+        ],
+        "temperature": 0.1,
+        "response_format": {
+            "type": "json_object"
+        },
+    }
+
+    async with aiohttp.ClientSession(
+        timeout=timeout
+    ) as session:
+
+        async with session.post(
+            DEEPSEEK_API_URL,
+            headers=headers,
+            json=payload,
+        ) as response:
+
+            response_text = await response.text()
+
+            if response.status != 200:
+                raise RuntimeError(
+                    f"DeepSeek API вернул HTTP {response.status}: "
+                    f"{response_text[:1000]}"
+                )
+
+            try:
+                response_data = json.loads(response_text)
+                content = response_data["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError, json.JSONDecodeError):
+                raise RuntimeError(
+                    "Не удалось прочитать ответ DeepSeek API."
+                )
+
+    try:
+        result = _extract_json(content)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"DeepSeek вернул некорректный JSON: {exc}"
+        )
+
+    return _validate_result(result)
+
+
+def analyze_receipt_sync(ocr_text):
+    """
+    Синхронная обёртка для отдельных тестовых скриптов.
+    """
+
+    return asyncio.run(analyze_receipt(ocr_text))

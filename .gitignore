@@ -25,3 +25,17 @@ test_receipts/results/
 
 # Private test receipts
 test_receipts/originals/
+
+# Temporary audit and backup files
+PROJECT_AUDIT*.txt
+telegram_bot_backup.py
+
+# OCR test data (if not already covered)
+data/receipts/*.jpg
+data/receipts/*.png
+data/receipts/*.webp
+
+# Python build artifacts
+build/
+dist/
+*.egg-info/

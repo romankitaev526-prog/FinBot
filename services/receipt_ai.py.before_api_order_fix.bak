@@ -1,0 +1,467 @@
+﻿import asyncio
+import json
+import os
+from decimal import Decimal, InvalidOperation
+
+import aiohttp
+from dotenv import load_dotenv
+from services.receipt_classifier import classify_document
+
+
+load_dotenv()
+
+DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
+DEEPSEEK_MODEL = "deepseek-chat"
+REQUEST_TIMEOUT = 90
+
+
+SYSTEM_PROMPT = """
+Ты — система анализа кассовых чеков и других торговых документов.
+
+Тебе передаются OCR-блоки с текстом, координатами и уверенностью распознавания.
+
+Правила анализа:
+
+1. Не придумывай отсутствующие данные.
+2. Учитывай координаты блоков при сопоставлении названий, количества,
+   цены за единицу и итоговой стоимости товарной позиции.
+3. Блоки с близкими координатами Y могут относиться к одной строке.
+4. Координаты X помогают определить расположение названия и суммы.
+5. Не считай количество или цену за единицу итоговой стоимостью позиции.
+6. amount — итоговая стоимость всей товарной позиции.
+7. Если сумма позиции не распознана уверенно, amount = null.
+8. Не добавляй в товары скидки, оплату, сдачу и служебные строки.
+9. Извлекай напечатанный итог документа, не вычисляй его самостоятельно.
+10. Не путай кассовый чек с бланком заказа или накладной.
+11. Не исправляй сомнительные названия товаров догадками.
+12. Низкая confidence OCR означает повышенную неопределённость.
+13. Если данные противоречат друг другу, добавь предупреждение.
+14. Не пропускай товарные позиции только потому, что OCR распознал
+    их название или сумму не полностью.
+
+Верни исключительно JSON:
+
+{
+    "document_type": "receipt | order | invoice | other | unknown",
+    "store": null,
+    "date": null,
+    "time": null,
+    "total": null,
+    "payment_method": null,
+    "discount": null,
+    "items": [
+        {
+            "name": "Название товара",
+            "amount": 100.00,
+            "quantity": null,
+            "unit": null,
+            "category": null
+        }
+    ],
+    "confidence": 0.0,
+    "warnings": []
+}
+
+amount, total и discount — числа или null.
+confidence — число от 0 до 1.
+"""
+
+
+def prepare_ocr_data(blocks, image_width, image_height):
+    """
+    Проверяет и подготавливает OCR-блоки для передачи AI.
+    Не изменяет исходные блоки.
+    """
+
+    if not isinstance(blocks, list) or not blocks:
+        raise ValueError("Список OCR-блоков пуст или имеет неверный формат.")
+
+    if image_width <= 0 or image_height <= 0:
+        raise ValueError("Некорректные размеры изображения.")
+
+    prepared_blocks = []
+
+    for index, block in enumerate(blocks, start=1):
+        if not isinstance(block, dict):
+            raise ValueError(f"OCR-блок {index} имеет неверный формат.")
+
+        text = block.get("text")
+
+        if not isinstance(text, str) or not text.strip():
+            continue
+
+        try:
+            x1 = float(block["x1"])
+            y1 = float(block["y1"])
+            x2 = float(block["x2"])
+            y2 = float(block["y2"])
+            confidence = float(block["confidence"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(f"Некорректные координаты OCR-блока {index}.")
+
+        if not all(
+            value == value and abs(value) != float("inf")
+            for value in (x1, y1, x2, y2, confidence)
+        ):
+            raise ValueError(f"Некорректные числовые данные блока {index}.")
+
+        if x2 < x1 or y2 < y1:
+            raise ValueError(f"Некорректные границы OCR-блока {index}.")
+
+        if not 0 <= confidence <= 1:
+            raise ValueError(f"Некорректная confidence блока {index}.")
+
+        prepared_blocks.append({
+            "text": text.strip(),
+            "x1": round(x1, 1),
+            "y1": round(y1, 1),
+            "x2": round(x2, 1),
+            "y2": round(y2, 1),
+            "cx": round((x1 + x2) / 2, 1),
+            "cy": round((y1 + y2) / 2, 1),
+            "confidence": round(confidence, 3),
+        })
+
+    if not prepared_blocks:
+        raise ValueError("Не осталось корректных OCR-блоков.")
+
+    return {
+        "image_width": int(image_width),
+        "image_height": int(image_height),
+        "blocks": prepared_blocks,
+    }
+
+
+def _to_decimal(value, field_name, allow_zero=True):
+    if value is None:
+        return None
+
+    try:
+        result = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise ValueError(f"Некорректное значение поля {field_name}.")
+
+    if not result.is_finite():
+        raise ValueError(f"Некорректное значение поля {field_name}.")
+
+    if result < 0 or (not allow_zero and result == 0):
+        raise ValueError(f"Недопустимое значение поля {field_name}.")
+
+    return result.quantize(Decimal("0.01"))
+
+
+def _validate_result(data):
+    if not isinstance(data, dict):
+        raise ValueError("Ответ AI не является JSON-объектом.")
+
+    allowed_types = {
+        "receipt",
+        "order",
+        "invoice",
+        "other",
+        "unknown",
+    }
+
+    document_type = data.get("document_type")
+
+    if document_type not in allowed_types:
+        raise ValueError(f"Неизвестный тип документа: {document_type}")
+
+    items = data.get("items")
+
+    if not isinstance(items, list):
+        raise ValueError("Поле items должно быть списком.")
+
+    normalized_items = []
+
+    for index, item in enumerate(items, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"Позиция {index} имеет неправильный формат.")
+
+        name = item.get("name")
+        amount = item.get("amount")
+
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"У позиции {index} отсутствует название.")
+
+        amount = _to_decimal(
+            amount,
+            f"amount позиции {index}",
+            allow_zero=False,
+        )
+
+        quantity = item.get("quantity")
+
+        if quantity is not None:
+            try:
+                quantity = Decimal(str(quantity))
+            except (InvalidOperation, ValueError):
+                raise ValueError(f"Некорректное количество позиции {index}.")
+
+            if not quantity.is_finite() or quantity <= 0:
+                raise ValueError(f"Некорректное количество позиции {index}.")
+
+        normalized_items.append({
+            "name": name.strip(),
+            "amount": amount,
+            "quantity": quantity,
+            "unit": item.get("unit"),
+            "category": item.get("category"),
+        })
+
+    total = _to_decimal(data.get("total"), "total")
+    discount = _to_decimal(data.get("discount"), "discount")
+
+    try:
+        confidence = float(data.get("confidence", 0))
+    except (ValueError, TypeError):
+        raise ValueError("Некорректная уверенность AI.")
+
+    if not 0 <= confidence <= 1:
+        raise ValueError("Уверенность должна быть от 0 до 1.")
+
+    warnings = data.get("warnings", [])
+
+    if not isinstance(warnings, list) or not all(
+        isinstance(item, str) for item in warnings
+    ):
+        raise ValueError("Поле warnings должно быть списком строк.")
+
+    for field in ("store", "date", "time", "payment_method"):
+        value = data.get(field)
+
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"Поле {field} должно быть строкой или null.")
+
+    return {
+        "document_type": document_type,
+        "store": data.get("store"),
+        "date": data.get("date"),
+        "time": data.get("time"),
+        "total": total,
+        "payment_method": data.get("payment_method"),
+        "discount": discount,
+        "items": normalized_items,
+        "confidence": confidence,
+        "warnings": warnings,
+    }
+
+
+def _extract_json(content):
+    content = content.strip()
+
+    if content.startswith("```"):
+        lines = content.splitlines()
+
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+
+        content = "\n".join(lines)
+
+    return json.loads(content)
+
+
+async def analyze_receipt(
+    blocks,
+    image_width,
+    image_height,
+    document_type="receipt",
+):
+    """
+    Анализирует OCR-блоки через DeepSeek.
+    Передаёт текст, координаты и confidence.
+    """
+
+    api_key = os.getenv("DEEPSEEK_API_KEY")
+
+    if not api_key:
+        raise RuntimeError(
+            "Не задан DEEPSEEK_API_KEY в файле .env."
+        )
+
+    classification = classify_document(blocks)
+
+    if classification["document_type"] != "receipt":
+        raise ValueError(
+            "AI-анализ расходов запрещён. "
+            f"Классификатор определил документ как: "
+            f"{classification['document_type']}."
+        )
+
+    if document_type != "receipt":
+        raise ValueError(
+            "AI-анализ расходов разрешён только для кассового чека."
+        )
+
+    ocr_data = prepare_ocr_data(
+        blocks,
+        image_width,
+        image_height,
+    )
+
+    user_content = (
+        "Проанализируй OCR-блоки кассового чека. "
+        "Сопоставляй элементы по координатам. "
+        "Не придумывай отсутствующие суммы.\n\n"
+        + json.dumps(ocr_data, ensure_ascii=False)
+    )
+
+    timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    payload = {
+        "model": DEEPSEEK_MODEL,
+        "messages": [
+            {
+                "role": "system",
+                "content": SYSTEM_PROMPT,
+            },
+            {
+                "role": "user",
+                "content": user_content,
+            },
+        ],
+        "temperature": 0.1,
+        "response_format": {
+            "type": "json_object"
+        },
+    }
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(
+            DEEPSEEK_API_URL,
+            headers=headers,
+            json=payload,
+        ) as response:
+
+            response_text = await response.text()
+
+            if response.status != 200:
+                raise RuntimeError(
+                    f"DeepSeek API вернул HTTP {response.status}: "
+                    f"{response_text[:1000]}"
+                )
+
+            try:
+                response_data = json.loads(response_text)
+                content = response_data["choices"][0]["message"]["content"]
+            except (KeyError, IndexError, TypeError, json.JSONDecodeError):
+                raise RuntimeError(
+                    "Не удалось прочитать ответ DeepSeek API."
+                )
+
+    try:
+        result = _extract_json(content)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"DeepSeek вернул некорректный JSON: {exc}"
+        )
+
+    return _validate_result(result)
+
+
+def analyze_receipt_sync(
+    blocks,
+    image_width,
+    image_height,
+    document_type="receipt",
+):
+    """Синхронная обёртка для тестовых скриптов."""
+
+    return asyncio.run(
+        analyze_receipt(
+            blocks,
+            image_width,
+            image_height,
+            document_type,
+        )
+    )
+
+def validate_receipt_totals(items, receipt_total, tolerance=Decimal("0.02")):
+    """
+    Независимо сверяет сумму товарных позиций
+    с напечатанным итогом документа.
+    """
+
+    if not isinstance(items, list) or not items:
+        return {
+            "valid": False,
+            "items_total": None,
+            "receipt_total": receipt_total,
+            "difference": None,
+            "error": "Нет товарных позиций для проверки.",
+        }
+
+    if receipt_total is None:
+        return {
+            "valid": False,
+            "items_total": None,
+            "receipt_total": None,
+            "difference": None,
+            "error": "Не найден напечатанный итог чека.",
+        }
+
+    total = Decimal("0.00")
+
+    for index, item in enumerate(items, start=1):
+        amount = item.get("amount")
+
+        if not isinstance(amount, Decimal):
+            try:
+                amount = Decimal(str(amount))
+            except (InvalidOperation, ValueError, TypeError):
+                return {
+                    "valid": False,
+                    "items_total": None,
+                    "receipt_total": receipt_total,
+                    "difference": None,
+                    "error": f"Некорректная сумма позиции {index}.",
+                }
+
+        if not amount.is_finite() or amount <= 0:
+            return {
+                "valid": False,
+                "items_total": None,
+                "receipt_total": receipt_total,
+                "difference": None,
+                "error": f"Недопустимая сумма позиции {index}.",
+            }
+
+        total += amount
+
+    total = total.quantize(Decimal("0.01"))
+
+    try:
+        printed_total = Decimal(str(receipt_total)).quantize(
+            Decimal("0.01")
+        )
+    except (InvalidOperation, ValueError, TypeError):
+        return {
+            "valid": False,
+            "items_total": total,
+            "receipt_total": receipt_total,
+            "difference": None,
+            "error": "Некорректный напечатанный итог.",
+        }
+
+    difference = abs(total - printed_total)
+
+    return {
+        "valid": difference <= tolerance,
+        "items_total": total,
+        "receipt_total": printed_total,
+        "difference": difference,
+        "error": None if difference <= tolerance else (
+            f"Сумма товаров ({total}) не совпадает "
+            f"с итогом чека ({printed_total}). "
+            f"Разница: {difference}."
+        ),
+    }
+

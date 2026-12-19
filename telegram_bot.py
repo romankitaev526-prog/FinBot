@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import os
 
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -8,6 +8,7 @@ from aiogram.types import BotCommand, BotCommandScopeDefault
 from dotenv import load_dotenv
 
 from bot.handlers import router
+# from bot.receipt_handlers import receipt_router
 from database.db import init_db
 
 
@@ -30,20 +31,22 @@ async def main():
 
     await bot.set_my_commands(
         [
-            BotCommand(command="start", description="Запустить бота"),
-            BotCommand(command="balance", description="Показать баланс"),
-            BotCommand(command="history", description="История операций"),
-            BotCommand(command="add", description="Добавить операцию"),
+            BotCommand(command="start", description="🚀 Запустить бота"),
+            BotCommand(command="balance", description="💰 Показать баланс"),
+            BotCommand(command="history", description="📜 История операций"),
+            BotCommand(command="add", description="➕ Добавить операцию"),
             BotCommand(
                 command="add_category",
                 description="➕ Добавить категорию"
             ),
-            BotCommand(command="language", description="Выбрать язык"),
+            BotCommand(command="language", description="🌐 Выбрать язык"),
         ],
         scope=BotCommandScopeDefault(),
         language_code="ru",
     )
 
+    # Обработчик чеков подключаем перед основным роутером.
+#     dp.include_router(receipt_router)
     dp.include_router(router)
 
     print("FinBot запущен!")
