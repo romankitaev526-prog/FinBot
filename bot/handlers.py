@@ -345,6 +345,25 @@ async def edit_current_screen(callback, text, reply_markup=None):
 
 
 # --------------------------------------------------
+
+# --------------------------------------------------
+# Глобальная отмена операций
+# --------------------------------------------------
+@router.message(Command("cancel", "отмена"))
+async def global_cancel(message: Message, state: FSMContext):
+    telegram_id = message.from_user.id
+    language = get_user_language(telegram_id)
+    await state.clear()
+    await delete_user_message(message)
+    await show_home(
+        message.bot,
+        telegram_id,
+        message.chat.id
+    )
+    await message.answer(
+        "❌ Операция отменена." if language == "ru" else "❌ Operation cancelled."
+    )
+
 # Главное меню
 # --------------------------------------------------
 
@@ -2928,6 +2947,25 @@ async def language_callback(callback: CallbackQuery):
 
 
 # --------------------------------------------------
+
+# --------------------------------------------------
+# Глобальная отмена операций
+# --------------------------------------------------
+@router.message(Command("cancel", "отмена"))
+async def global_cancel(message: Message, state: FSMContext):
+    telegram_id = message.from_user.id
+    language = get_user_language(telegram_id)
+    await state.clear()
+    await delete_user_message(message)
+    await show_home(
+        message.bot,
+        telegram_id,
+        message.chat.id
+    )
+    await message.answer(
+        "❌ Операция отменена." if language == "ru" else "❌ Operation cancelled."
+    )
+
 # Главное меню и совместимость с командами
 # --------------------------------------------------
 
